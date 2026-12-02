@@ -51,6 +51,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private float _lastBowPullRatio;
         private long _lastBowFullHoldMs = -10000L;
         private bool _wasInSlowMo;
+        private bool _wasElectrocuted;
+        private long _lastElectrocuteStatusPulseMs = -10000L;
         private bool _isAirborne;
         private long _airborneStartMs;
         private float _prevImbueEnergyLeft;
@@ -127,6 +129,23 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
             // 2. Underwater resistance / drowning pulse
             _synth.TickUnderwater(_boundCreature.eyesUnderwater, isDead, nowMs);
+
+            // 2b. Active Electrocute status safeguard (guarantees unmistakable electric jolts even if damage ticks are tiny/periodic)
+            if (!isDead)
+            {
+                bool electrocuted = _boundCreature.HasStatus("Electrocute");
+                if (electrocuted && (!_wasElectrocuted || nowMs - _lastElectrocuteStatusPulseMs >= 260L))
+                {
+                    _lastElectrocuteStatusPulseMs = nowMs;
+                    var shockPoint = new TcsHitPoint(0f, 0.25f, 1.0f, LH_ZoneHint.Torso, false);
+                    _synth.EmitPlayerDamage(in shockPoint, DamageKind.Lightning, 12f, _boundCreature.maxHealth, false, false, nowMs);
+                }
+                _wasElectrocuted = electrocuted;
+            }
+            else
+            {
+                _wasElectrocuted = false;
+            }
 
             // 3. Track actual airborne state so wall bumps / steps never fake-trigger LandImpact
             Locomotion activeLoco = _boundPlayerLocomotion ?? _boundLocomotion;
@@ -385,6 +404,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             UnbindAllHeldItems();
             _activeBowString = null;
             _lastBowPullRatio = 0f;
+            _wasElectrocuted = false;
             _isAirborne = false;
             _prevImbueItemLeft = null;
             _prevImbueItemRight = null;
@@ -604,11 +624,17 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (eventTime != EventTime.OnEnd || _synth == null || _boundCreature == null || ci == null) return;
             if (ci.ignoreDamage) return;
 
+            DamageKind kind = ClassifyDamageKind(ci);
             float dmg = ci.damageStruct.damage;
-            if (dmg < 0.5f) return;
+            float minDmg = (kind == DamageKind.Lightning || kind == DamageKind.Fire) ? 0.1f : 0.5f;
+            if (dmg < minDmg) return;
 
-            // Ignore self-ragdoll micro-scrapes
-            if (ci.sourceColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
+            // Ignore self-ragdoll micro-scrapes (but allow elemental Lightning/Fire status damage)
+            if (kind != DamageKind.Lightning && kind != DamageKind.Fire
+                && ci.sourceColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature)
+            {
+                return;
+            }
 
             UnityMathExtensions.GetPlayerTorsoFrame(_boundCreature, out Vec3 torsoCenter, out Vec3 playerForward, out float torsoHalfHeight);
 
@@ -637,7 +663,6 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 bodyPart,
                 torsoHalfHeight);
 
-            DamageKind kind = ClassifyDamageKind(ci);
             bool deepThroughTorso = kind == DamageKind.Pierce
                 && ci.damageStruct.penetration != DamageStruct.Penetration.None
                 && (ci.damageStruct.penetrationDeepReached

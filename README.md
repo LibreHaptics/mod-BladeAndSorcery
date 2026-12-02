@@ -77,7 +77,7 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | | `PlayerDamage_Pierce` | `PreferEms` | Tight `0.14–0.22 m` spread pierce (`ActiveBraking`) |
 | | `PlayerDamage_PierceExit` | `SuppressEms` | Opposite-cylinder `(-ux, y, -uz)` exit pulse on deep torso penetration |
 | | `PlayerDamage_Blunt` | `PreferEms` / `SuppressEms` | `PreferEms` for normal hits; `BypassLimiter \| SuppressEms` for heavy/boss slams |
-| | `PlayerDamage_Lightning` | `PreferEms` | High-frequency `188–258 Hz` electric Square wave |
+| | `PlayerDamage_Lightning` | `PreferEms` | Intense full-body shock (Torso + dual-arm EMS spasm, `BypassLimiter \| ActiveBraking`, high floor even on small mage ticks) |
 | | `PlayerDamage_Fire` | `SuppressEms` | Warm undulating `58–92 Hz` Noise wave |
 | | `PlayerDamage_Gravity` | `SuppressEms` | Wide `1.25–1.80 m` low-frequency shockwave |
 | | `PlayerDeath` | `SuppressEms` | Omnidirectional `(0, 0, 0)`, `spread = 1.40 m`, `BypassLimiter` |
@@ -92,7 +92,7 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | **Archery** | `BowDraw` | `SuppressEms` | Delta-driven gentle upper-back (`Z = -0.95`) + balanced front tension while actively drawing |
 | | `BowRelease` | `PreferEms` | Elastic bow-arm + string-hand release snap |
 | **Magic & Telekinesis** | `SpellCharge_Fire_Left`, `SpellCharge_Fire_Right` | `SuppressEms` | Warm `62–108 Hz` charge hum |
-| | `SpellCharge_Lightning_Left`, `SpellCharge_Lightning_Right` | `PreferEms` | Crisp `178–252 Hz` electric crackle & spray |
+| | `SpellCharge_Lightning_Left`, `SpellCharge_Lightning_Right` | `PreferEms` + `SuppressEms` | Continuous gentle vibro hum + crisp Anti-Tetanus-safe EMS arc sparks (`44 ms` every `>= 265 ms`) |
 | | `SpellCharge_Gravity_Left`, `SpellCharge_Gravity_Right` | `SuppressEms` | Deep `30–54 Hz` gravity pulse |
 | | `SpellCharge_Generic_Left`, `SpellCharge_Generic_Right` | `SuppressEms` | Safe fallback for modded spells |
 | | `SpellCast_Fire_Left`, `SpellCast_Fire_Right` | `SuppressEms` | Fireball cast recoil (+ shoulder kick on full charge) |

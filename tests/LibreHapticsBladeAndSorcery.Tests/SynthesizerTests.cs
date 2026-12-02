@@ -101,11 +101,20 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Blunt, 45f, 100f, false, isMassiveShockwave: true, 1200));
             Assert.True((tx.LastBatch[0].flags & (LH_Flags.BypassLimiter | LH_Flags.SuppressEms)) == (LH_Flags.BypassLimiter | LH_Flags.SuppressEms));
 
-            // 5. Lightning (PreferEms), Fire (SuppressEms), Gravity (SuppressEms, wide spread 1.25..1.80)
-            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Lightning, 15f, 100f, false, false, 1300));
-            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
-            Assert.InRange(tx.LastBatch[0].base_freq_hz, 185f, 260f);
+            // 5. Lightning (HARD full-body shock: Torso + ArmLeft + ArmRight, BypassLimiter | ActiveBraking | PreferEms, even on small 3 HP mage tick!)
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Lightning, 3f, 100f, false, false, 1300));
+            Assert.Equal(3, tx.LastBatch.Length);
+            Assert.Equal(EffectTags.PlayerDamage_Lightning, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & (LH_Flags.PreferEms | LH_Flags.BypassLimiter | LH_Flags.ActiveBraking)) == (LH_Flags.PreferEms | LH_Flags.BypassLimiter | LH_Flags.ActiveBraking));
+            Assert.True(tx.LastBatch[0].energy >= 1.15f, "Lightning hit must feel viscerally strong even on small ticks");
+            Assert.InRange(tx.LastBatch[0].base_freq_hz, 195f, 260f);
+            Assert.Equal(LH_ZoneHint.ArmLeft, tx.LastBatch[1].zone_hint);
+            Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[2].zone_hint);
+            Assert.True((tx.LastBatch[1].flags & LH_Flags.PreferEms) != 0);
+            Assert.True((tx.LastBatch[2].flags & LH_Flags.PreferEms) != 0);
+            Assert.True(tx.LastBatch[1].energy >= 0.85f && tx.LastBatch[2].energy >= 0.85f);
 
+            // Fire (SuppressEms) and Gravity (SuppressEms, wide spread 1.25..1.80)
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Fire, 10f, 100f, false, false, 1300));
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
 
@@ -214,9 +223,20 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.Equal(SpellElement.Gravity, BasHapticSynthesizer.ClassifySpellElement("Gravity"));
             Assert.Equal(SpellElement.Generic, BasHapticSynthesizer.ClassifySpellElement("CustomFrostModSpell"));
 
-            // Spell charge & cast
+            // Spell charge & cast: Lightning separates crisp Anti-Tetanus-safe EMS sparks (>=265ms, 44ms decay)
+            // from continuous gentle vibration hum (SuppressEms) so SafetyGuard never triggers 1s lockout!
             Assert.True(synth.TickSpellCharge(true, SpellElement.Lightning, 0.8f, isSpraying: true, 2000));
             Assert.Equal(EffectTags.SpellCharge_Lightning_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+            Assert.True(tx.LastBatch[0].decay_ms <= 46f, "EMS spark decay must stay short (~44ms) to preserve >200ms rest gap");
+
+            // 100 ms later during spray -> vibration-only hum (SuppressEms), NO back-to-back EMS!
+            Assert.True(synth.TickSpellCharge(true, SpellElement.Lightning, 0.8f, isSpraying: true, 2100));
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.False((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+
+            // 270 ms after first spark -> next crisp EMS arc fires safely (>220ms muscle relaxation elapsed)
+            Assert.True(synth.TickSpellCharge(true, SpellElement.Lightning, 0.8f, isSpraying: true, 2270));
             Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
 
             Assert.True(synth.TickSpellCharge(false, SpellElement.Generic, 0.5f, false, 2000));

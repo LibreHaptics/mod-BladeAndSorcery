@@ -58,6 +58,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         private const long WallTapCooldownMs = 140L;
         private const long ParryCooldownMs = 70L;
         private const long DamageCooldownMs = 45L;
+        private const long LightningDamageCooldownMs = 90L;
         private const long DismemberCooldownMs = 110L;
         private const long UnstickCooldownMs = 95L;
         private const long KickCooldownMs = 130L;
@@ -70,7 +71,11 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
         private const long BowDrawPulseIntervalMs = 180L;
         private const long SpellChargeIntervalMs = 135L;
-        private const long SpellSprayLightningIntervalMs = 85L;
+        private const long SpellSprayVibroIntervalMs = 85L;
+        // Anti-Tetanus safe EMS spark cadence: 44 ms decay + >= 220 ms rest (> 200 ms SafetyGuard reset threshold)
+        private const long LightningEmsSparkChargeIntervalMs = 275L;
+        private const long LightningEmsSparkSprayIntervalMs = 265L;
+        private const float LightningEmsSparkDecayMs = 44.0f;
         private const long SpellMergeChargeIntervalMs = 130L;
         private const long TelekinesisHoldIntervalMs = 170L;
         private const long WeaponImbueIntervalMs = 150L;
@@ -101,11 +106,16 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         private long _lastBowDrawMs = -1000L;
         private long _lastSpellChargeLeftMs = -1000L;
         private long _lastSpellChargeRightMs = -1000L;
+        private long _lastLightningEmsLeftMs = -1000L;
+        private long _lastLightningEmsRightMs = -1000L;
         private long _lastSpellMergeChargeMs = -1000L;
+        private long _lastSpellMergeEmsMs = -1000L;
         private long _lastTkHoldLeftMs = -1000L;
         private long _lastTkHoldRightMs = -1000L;
         private long _lastImbueLeftMs = -1000L;
         private long _lastImbueRightMs = -1000L;
+        private long _lastImbueEmsLeftMs = -1000L;
+        private long _lastImbueEmsRightMs = -1000L;
 
         // Simplified single-beat ERM heartbeat state (no overlapping lub-dub smear)
         private long _lastHeartbeatMs = -10000L;
@@ -145,11 +155,16 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             _lastBowDrawMs = -10000L;
             _lastSpellChargeLeftMs = -10000L;
             _lastSpellChargeRightMs = -10000L;
+            _lastLightningEmsLeftMs = -10000L;
+            _lastLightningEmsRightMs = -10000L;
             _lastSpellMergeChargeMs = -10000L;
+            _lastSpellMergeEmsMs = -10000L;
             _lastTkHoldLeftMs = -10000L;
             _lastTkHoldRightMs = -10000L;
             _lastImbueLeftMs = -10000L;
             _lastImbueRightMs = -10000L;
+            _lastImbueEmsLeftMs = -10000L;
+            _lastImbueEmsRightMs = -10000L;
 
             _lastHeartbeatMs = -10000L;
             _wasUnderwater = false;
@@ -175,7 +190,8 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
             int kindIdx = (int)kind;
             if (kindIdx < 0 || kindIdx >= _lastDamageByKindMs.Length) kindIdx = 0;
-            if (nowMs - _lastDamageByKindMs[kindIdx] < DamageCooldownMs)
+            long dmgCooldown = kind == DamageKind.Lightning ? LightningDamageCooldownMs : DamageCooldownMs;
+            if (nowMs - _lastDamageByKindMs[kindIdx] < dmgCooldown)
             {
                 return false;
             }
@@ -247,16 +263,20 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     break;
 
                 case DamageKind.Lightning:
-                    baseFlags = ResolveEms(LH_Flags.PreferEms);
-                    spread = Lerp(0.35f, 0.65f, dmgNorm);
-                    energy = Lerp(0.55f, 1.30f, dmgNorm);
-                    sharpness = 0.85f;
-                    baseFreq = Lerp(188f, 258f, dmgNorm);
-                    freqGlide = 35f;
-                    decayMs = Lerp(90f, 175f, dmgNorm);
+                {
+                    // Getting zapped by Lightning must feel viscerally shocking even on small mage-spray ticks!
+                    float shockNorm = Clamp(damageAmount / 18f, 0.55f, 1.0f);
+                    baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.BypassLimiter | LH_Flags.PreferEms);
+                    spread = Lerp(0.55f, 0.95f, shockNorm);
+                    energy = Lerp(1.15f, 1.85f, shockNorm);
+                    sharpness = 0.96f;
+                    baseFreq = Lerp(195f, 255f, shockNorm);
+                    freqGlide = 40f;
+                    decayMs = Lerp(135f, 220f, shockNorm);
                     wave = LH_WaveShape.Square;
                     hash = EffectTags.PlayerDamage_Lightning;
                     break;
+                }
 
                 case DamageKind.Fire:
                     baseFlags = LH_Flags.SuppressEms;
@@ -324,6 +344,46 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     -18f,
                     Math.Max(65f, decayMs * 0.85f),
                     LH_WaveShape.Triangle,
+                    hash);
+            }
+
+            // Full-body electric jolt: when hit by Lightning on Torso/Head, add synchronized dual-arm EMS spasm
+            // in the same datagram (same hash so .lhfx overrides replace the whole shock cleanly).
+            if (kind == DamageKind.Lightning && (hit.ZoneHint == LH_ZoneHint.Torso || hit.ZoneHint == LH_ZoneHint.Head))
+            {
+                float armShockEnergy = Clamp(energy * 0.78f, 0.85f, 1.45f);
+                float armShockDecay = Clamp(decayMs * 0.80f, 110f, 170f);
+                LH_Flags armShockFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.BypassLimiter | LH_Flags.PreferEms);
+
+                TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
+                TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
+
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact,
+                    leftArm.ZoneHint,
+                    armShockFlags,
+                    leftArm.X, leftArm.Y, leftArm.Z,
+                    0.35f,
+                    ScaleEnergy(armShockEnergy),
+                    0.96f,
+                    baseFreq,
+                    35f,
+                    armShockDecay,
+                    LH_WaveShape.Square,
+                    hash);
+
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact,
+                    rightArm.ZoneHint,
+                    armShockFlags,
+                    rightArm.X, rightArm.Y, rightArm.Z,
+                    0.35f,
+                    ScaleEnergy(armShockEnergy),
+                    0.96f,
+                    baseFreq,
+                    35f,
+                    armShockDecay,
+                    LH_WaveShape.Square,
                     hash);
             }
 
@@ -850,17 +910,71 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         {
             if (!_config.Enabled || !_config.EnableMagic) return false;
 
-            long interval = (isSpraying && element == SpellElement.Lightning)
-                ? SpellSprayLightningIntervalMs
-                : SpellChargeIntervalMs;
-
-            ref long lastMs = ref (isLeft ? ref _lastSpellChargeLeftMs : ref _lastSpellChargeRightMs);
-            if (nowMs - lastMs < interval) return false;
-            lastMs = nowMs;
-
             float t = (float.IsNaN(chargeRatio) || float.IsInfinity(chargeRatio)) ? 0.5f : Clamp(chargeRatio, 0.05f, 1.0f);
             TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
             TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
+
+            // Lightning special handling:
+            // Separate continuous gentle vibration hum (SuppressEms) from crisp intermittent EMS arc sparks
+            // (PreferEms, 44 ms decay, >= 265 ms interval -> > 220 ms relaxation gap > 200 ms Anti-Tetanus reset!).
+            if (element == SpellElement.Lightning)
+            {
+                long vibroInterval = isSpraying ? SpellSprayVibroIntervalMs : SpellChargeIntervalMs;
+                long emsInterval = isSpraying ? LightningEmsSparkSprayIntervalMs : LightningEmsSparkChargeIntervalMs;
+
+                ref long lastVibroMs = ref (isLeft ? ref _lastSpellChargeLeftMs : ref _lastSpellChargeRightMs);
+                ref long lastEmsMs = ref (isLeft ? ref _lastLightningEmsLeftMs : ref _lastLightningEmsRightMs);
+
+                bool fireEmsSpark = (nowMs - lastEmsMs) >= emsInterval;
+                bool fireVibroHum = (nowMs - lastVibroMs) >= vibroInterval;
+                if (!fireEmsSpark && !fireVibroHum) return false;
+
+                uint lightningHash = isLeft ? EffectTags.SpellCharge_Lightning_Left : EffectTags.SpellCharge_Lightning_Right;
+                TcsHitPoint target = (isSpraying || t > 0.65f) ? arm : hand;
+                int count = 0;
+
+                if (fireEmsSpark)
+                {
+                    lastEmsMs = nowMs;
+                    lastVibroMs = nowMs; // Keep hum synchronized with spark frame
+                    _batch[count++] = LH_EventPacket.CreateParametric(
+                        LH_BusID.Environment,
+                        target.ZoneHint,
+                        ResolveEms(LH_Flags.PreferEms),
+                        target.X, target.Y, target.Z,
+                        0.24f,
+                        ScaleEnergy(Lerp(0.22f, isSpraying ? 0.54f : 0.44f, t)),
+                        0.88f,
+                        Lerp(180f, 250f, t),
+                        28f,
+                        LightningEmsSparkDecayMs,
+                        LH_WaveShape.Square,
+                        lightningHash);
+                }
+                else if (fireVibroHum)
+                {
+                    lastVibroMs = nowMs;
+                    _batch[count++] = LH_EventPacket.CreateParametric(
+                        LH_BusID.Environment,
+                        target.ZoneHint,
+                        LH_Flags.SuppressEms,
+                        target.X, target.Y, target.Z,
+                        0.24f,
+                        ScaleEnergy(Lerp(0.12f, isSpraying ? 0.34f : 0.26f, t)),
+                        0.55f,
+                        Lerp(175f, 235f, t),
+                        18f,
+                        55f,
+                        LH_WaveShape.Noise,
+                        lightningHash);
+                }
+
+                return count > 0 && _transport.SendBatch(_batch, count);
+            }
+
+            ref long lastMs = ref (isLeft ? ref _lastSpellChargeLeftMs : ref _lastSpellChargeRightMs);
+            if (nowMs - lastMs < SpellChargeIntervalMs) return false;
+            lastMs = nowMs;
 
             LH_Flags flags;
             float freq;
@@ -877,19 +991,9 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     freq = Lerp(62f, 108f, t);
                     glide = 16f;
                     decay = 95f;
-                    energy = Lerp(0.18f, 0.56f, t);
+                    energy = Lerp(0.16f, 0.44f, t);
                     wave = LH_WaveShape.Noise;
                     hash = isLeft ? EffectTags.SpellCharge_Fire_Left : EffectTags.SpellCharge_Fire_Right;
-                    break;
-
-                case SpellElement.Lightning:
-                    flags = ResolveEms(LH_Flags.PreferEms);
-                    freq = Lerp(178f, 252f, t);
-                    glide = 28f;
-                    decay = isSpraying ? 65f : 78f;
-                    energy = Lerp(0.24f, isSpraying ? 0.72f : 0.58f, t);
-                    wave = LH_WaveShape.Square;
-                    hash = isLeft ? EffectTags.SpellCharge_Lightning_Left : EffectTags.SpellCharge_Lightning_Right;
                     break;
 
                 case SpellElement.Gravity:
@@ -897,7 +1001,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     freq = Lerp(30f, 54f, t);
                     glide = -8f;
                     decay = 115f;
-                    energy = Lerp(0.22f, 0.64f, t);
+                    energy = Lerp(0.18f, 0.48f, t);
                     wave = LH_WaveShape.Sine;
                     hash = isLeft ? EffectTags.SpellCharge_Gravity_Left : EffectTags.SpellCharge_Gravity_Right;
                     break;
@@ -908,22 +1012,21 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     freq = Lerp(75f, 130f, t);
                     glide = 12f;
                     decay = 90f;
-                    energy = Lerp(0.18f, 0.50f, t);
+                    energy = Lerp(0.16f, 0.42f, t);
                     wave = LH_WaveShape.Triangle;
                     hash = isLeft ? EffectTags.SpellCharge_Generic_Left : EffectTags.SpellCharge_Generic_Right;
                     break;
             }
 
-            // Use Hand zone during early charge, Arm zone once spraying or heavily charged
-            TcsHitPoint target = (isSpraying || t > 0.65f) ? arm : hand;
+            TcsHitPoint nonLightningTarget = (isSpraying || t > 0.65f) ? arm : hand;
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment,
-                target.ZoneHint,
+                nonLightningTarget.ZoneHint,
                 flags,
-                target.X, target.Y, target.Z,
-                0.28f,
+                nonLightningTarget.X, nonLightningTarget.Y, nonLightningTarget.Z,
+                0.26f,
                 ScaleEnergy(energy),
-                element == SpellElement.Lightning ? 0.80f : 0.38f,
+                0.38f,
                 freq,
                 glide,
                 decay,
@@ -1039,30 +1142,39 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
             float t = (float.IsNaN(chargeRatio) || float.IsInfinity(chargeRatio)) ? 0.5f : Clamp(chargeRatio, 0.05f, 1.0f);
             bool isLightning = element == SpellElement.Lightning;
-            LH_Flags armFlags = isLightning ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms;
+
+            // For Lightning merge charge, only fire EMS arcs every >= 275 ms (44 ms decay) so Anti-Tetanus never locks out.
+            bool fireLightningEms = isLightning && (nowMs - _lastSpellMergeEmsMs >= LightningEmsSparkChargeIntervalMs);
+            if (fireLightningEms)
+            {
+                _lastSpellMergeEmsMs = nowMs;
+            }
+
+            LH_Flags armFlags = fireLightningEms ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms;
+            float armDecay = fireLightningEms ? LightningEmsSparkDecayMs : 95f;
             float freq = isLightning ? Lerp(185f, 255f, t) : (element == SpellElement.Gravity ? Lerp(30f, 52f, t) : Lerp(65f, 115f, t));
-            LH_WaveShape wave = isLightning ? LH_WaveShape.Square : (element == SpellElement.Fire ? LH_WaveShape.Noise : LH_WaveShape.Sine);
+            LH_WaveShape wave = isLightning ? (fireLightningEms ? LH_WaveShape.Square : LH_WaveShape.Noise) : (element == SpellElement.Fire ? LH_WaveShape.Noise : LH_WaveShape.Sine);
 
             TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
             TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
 
-            float armEnergy = Lerp(0.24f, 0.80f, t);
-            float chestEnergy = Lerp(0.18f, 0.72f, t);
+            float armEnergy = fireLightningEms ? Lerp(0.24f, 0.58f, t) : Lerp(0.18f, 0.48f, t);
+            float chestEnergy = Lerp(0.16f, 0.56f, t);
 
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment, leftArm.ZoneHint, armFlags,
-                leftArm.X, leftArm.Y, leftArm.Z, 0.30f,
-                ScaleEnergy(armEnergy), 0.55f, freq, 18f, 105f, wave, EffectTags.SpellMerge_Charge);
+                leftArm.X, leftArm.Y, leftArm.Z, 0.28f,
+                ScaleEnergy(armEnergy), fireLightningEms ? 0.88f : 0.50f, freq, 18f, armDecay, wave, EffectTags.SpellMerge_Charge);
 
             _batch[1] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment, rightArm.ZoneHint, armFlags,
-                rightArm.X, rightArm.Y, rightArm.Z, 0.30f,
-                ScaleEnergy(armEnergy), 0.55f, freq, 18f, 105f, wave, EffectTags.SpellMerge_Charge);
+                rightArm.X, rightArm.Y, rightArm.Z, 0.28f,
+                ScaleEnergy(armEnergy), fireLightningEms ? 0.88f : 0.50f, freq, 18f, armDecay, wave, EffectTags.SpellMerge_Charge);
 
             _batch[2] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
-                0.0f, 0.25f, 0.95f, Lerp(0.35f, 0.78f, t),
-                ScaleEnergy(chestEnergy), 0.45f, Clamp(freq * 0.6f, 32f, 130f), 12f, 120f, LH_WaveShape.Sine, EffectTags.SpellMerge_Charge);
+                0.0f, 0.25f, 0.95f, Lerp(0.35f, 0.72f, t),
+                ScaleEnergy(chestEnergy), 0.45f, Clamp(freq * 0.6f, 32f, 130f), 12f, 110f, LH_WaveShape.Sine, EffectTags.SpellMerge_Charge);
 
             return _transport.SendBatch(_batch, 3);
         }
@@ -1164,18 +1276,30 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
             bool isLightning = element == SpellElement.Lightning;
 
+            // Anti-Tetanus safe EMS spark cadence on Lightning weapon imbue
+            bool fireEms = false;
+            if (isLightning)
+            {
+                ref long lastEmsMs = ref (isLeft ? ref _lastImbueEmsLeftMs : ref _lastImbueEmsRightMs);
+                if (nowMs - lastEmsMs >= LightningEmsSparkChargeIntervalMs)
+                {
+                    lastEmsMs = nowMs;
+                    fireEms = true;
+                }
+            }
+
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment,
                 hand.ZoneHint,
-                isLightning ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms,
+                fireEms ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms,
                 hand.X, hand.Y, hand.Z,
-                0.22f,
-                ScaleEnergy(Lerp(0.14f, 0.36f, t)),
-                isLightning ? 0.72f : 0.35f,
+                0.20f,
+                ScaleEnergy(Lerp(0.12f, fireEms ? 0.34f : 0.26f, t)),
+                fireEms ? 0.85f : 0.35f,
                 isLightning ? 195f : (element == SpellElement.Gravity ? 46f : 92f),
                 12f,
-                85f,
-                isLightning ? LH_WaveShape.Square : LH_WaveShape.Sine,
+                fireEms ? LightningEmsSparkDecayMs : 75f,
+                fireEms ? LH_WaveShape.Square : LH_WaveShape.Sine,
                 isLeft ? EffectTags.WeaponImbue_Left : EffectTags.WeaponImbue_Right);
 
             return _transport.SendBatch(_batch, 1);
