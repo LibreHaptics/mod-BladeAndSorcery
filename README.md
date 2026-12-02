@@ -81,15 +81,15 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | | `PlayerDamage_Fire` | `SuppressEms` | Warm undulating `58–92 Hz` Noise wave |
 | | `PlayerDamage_Gravity` | `SuppressEms` | Wide `1.25–1.80 m` low-frequency shockwave |
 | | `PlayerDeath` | `SuppressEms` | Omnidirectional `(0, 0, 0)`, `spread = 1.40 m`, `BypassLimiter` |
-| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `PreferEms` (2H torso: `SuppressEms`) | Velocity-scaled strike (`>= 1.4 m/s`, 55 ms per-hand anti-spam) |
+| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `PreferEms` (2H torso & wall taps: `SuppressEms`) | Crisp kinetic feedback (`>= 1.6 m/s`, scaled clearly below incoming damage; static wall bumps `< 4.0 m/s` ignored) |
 | | `MeleeHitMetal_Left`, `MeleeHitMetal_Right`, `MeleeHitMetal_TwoHanded` | `PreferEms` (2H torso: `SuppressEms`) | Crisp `162–218 Hz` steel/armor clash |
-| | `PunchHit_Left`, `PunchHit_Right` | `PreferEms` | Hand + arm unarmed strike |
+| | `PunchHit_Left`, `PunchHit_Right` | `PreferEms` | Crisp hand-zone unarmed strike (ignores static walls) |
 | | `KickHit` | `SuppressEms` | `Feet` zone (`Y = -1.25`) |
 | | `MeleeDismember_Left`, `MeleeDismember_Right` | `PreferEms` | Crisp dismemberment/decapitation accent |
 | | `WeaponUnstick_Left`, `WeaponUnstick_Right` | `SuppressEms` | Subtle blade pull-out tug |
 | | `MeleeParry_Left`, `MeleeParry_Right` | `PreferEms` | Sharp weapon parry clang |
 | | `ShieldBlock_Left`, `ShieldBlock_Right` | `PreferEms` | Resonant shield block impact |
-| **Archery** | `BowDraw` | `SuppressEms` | Periodic `145 ms` dual-arm tension scaled with pull ratio |
+| **Archery** | `BowDraw` | `SuppressEms` | Delta-driven gentle upper-back (`Z = -0.95`) + balanced front tension while actively drawing |
 | | `BowRelease` | `PreferEms` | Elastic bow-arm + string-hand release snap |
 | **Magic & Telekinesis** | `SpellCharge_Fire_Left`, `SpellCharge_Fire_Right` | `SuppressEms` | Warm `62–108 Hz` charge hum |
 | | `SpellCharge_Lightning_Left`, `SpellCharge_Lightning_Right` | `PreferEms` | Crisp `178–252 Hz` electric crackle & spray |
@@ -111,9 +111,9 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | | `Holster_HipsRight` | `SuppressEms` | Right hip `(+0.75, -0.70, +0.35)` |
 | | `Grab_Left`, `Grab_Right` | `SuppressEms` | Delicate hand grip confirmation |
 | | `HealPotion` | `SuppressEms` | Warm chest healing wave (potion / food / spell heal) |
-| **Vitals & Environment** | `Heartbeat` | `SuppressEms` | Dynamic lub-dub at `(-0.30, 0.65, 0.95)` below 30% HP (`72–132 BPM`) |
+| **Vitals & Environment** | `Heartbeat` | `SuppressEms` | Crisp single-beat ERM-friendly pulse at `(-0.30, 0.65, 0.95)` below 30% HP (`68–112 BPM`, no overlap) |
 | | `FocusEnter`, `FocusExit` | `SuppressEms` | Slow-motion entry & exit bass swell |
-| | `LandImpact` | `SuppressEms` | `Feet` (`>= 2.5 m/s`) + lower `Torso` (`>= 6.5 m/s`) |
+| | `LandImpact` | `SuppressEms` | Airborne-gated downward landing (`>= 3.8 m/s` Feet + `>= 7.2 m/s` lower Torso) |
 | | `WaterSplash` | `SuppressEms` | Water entry splash wave |
 | | `DrowningPulse` | `SuppressEms` | Escalating underwater pressure/suffocation pulse |
 | | `TestPulse` | Chest: `SuppressEms`, Arms: `PreferEms` | Diagnostic Mod Options pulse |

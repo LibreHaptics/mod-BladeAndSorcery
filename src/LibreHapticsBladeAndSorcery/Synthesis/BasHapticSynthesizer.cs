@@ -47,32 +47,33 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
     public sealed class BasHapticSynthesizer
     {
         // Anti-spam physics thresholds & cooldowns (milliseconds)
-        public const float MinMeleeImpactSpeed = 1.4f;
-        public const float MinPunchImpactSpeed = 1.5f;
-        public const float MinKickImpactSpeed = 1.5f;
-        public const float MinLandingSpeed = 2.5f;
-        public const float HeavyLandingSpeed = 6.5f;
+        public const float MinMeleeImpactSpeed = 1.6f;
+        public const float MinWallImpactSpeed = 4.0f;
+        public const float MinPunchImpactSpeed = 1.8f;
+        public const float MinKickImpactSpeed = 1.8f;
+        public const float MinLandingSpeed = 3.8f;
+        public const float HeavyLandingSpeed = 7.2f;
 
-        private const long MeleeCooldownMs = 55L;
-        private const long ParryCooldownMs = 60L;
+        private const long MeleeCooldownMs = 65L;
+        private const long WallTapCooldownMs = 140L;
+        private const long ParryCooldownMs = 70L;
         private const long DamageCooldownMs = 45L;
-        private const long DismemberCooldownMs = 90L;
-        private const long UnstickCooldownMs = 80L;
-        private const long KickCooldownMs = 110L;
-        private const long GrabCooldownMs = 65L;
-        private const long HolsterCooldownMs = 70L;
+        private const long DismemberCooldownMs = 110L;
+        private const long UnstickCooldownMs = 95L;
+        private const long KickCooldownMs = 130L;
+        private const long GrabCooldownMs = 75L;
+        private const long HolsterCooldownMs = 80L;
         private const long HealCooldownMs = 220L;
         private const long FocusCooldownMs = 120L;
-        private const long LandCooldownMs = 180L;
+        private const long LandCooldownMs = 240L;
         private const long WaterSplashCooldownMs = 350L;
 
-        private const long BowDrawPulseIntervalMs = 145L;
+        private const long BowDrawPulseIntervalMs = 180L;
         private const long SpellChargeIntervalMs = 135L;
         private const long SpellSprayLightningIntervalMs = 85L;
         private const long SpellMergeChargeIntervalMs = 130L;
         private const long TelekinesisHoldIntervalMs = 170L;
         private const long WeaponImbueIntervalMs = 150L;
-        private const long HeartbeatDubDelayMs = 175L;
 
         private readonly ILhTransport _transport;
         private readonly LhModConfig _config;
@@ -106,10 +107,8 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         private long _lastImbueLeftMs = -1000L;
         private long _lastImbueRightMs = -1000L;
 
-        // Heartbeat lub-dub state
-        private long _lastHeartbeatLubMs = -10000L;
-        private bool _heartbeatDubPending;
-        private float _heartbeatPendingHpRatio = 0.25f;
+        // Simplified single-beat ERM heartbeat state (no overlapping lub-dub smear)
+        private long _lastHeartbeatMs = -10000L;
 
         // Underwater drowning state
         private bool _wasUnderwater;
@@ -152,8 +151,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             _lastImbueLeftMs = -10000L;
             _lastImbueRightMs = -10000L;
 
-            _lastHeartbeatLubMs = -10000L;
-            _heartbeatDubPending = false;
+            _lastHeartbeatMs = -10000L;
             _wasUnderwater = false;
             _underwaterStartMs = 0L;
             _lastDrowningPulseMs = -10000L;
@@ -200,12 +198,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             {
                 case DamageKind.Slash:
                     baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
-                    spread = Lerp(0.24f, 0.34f, dmgNorm);
-                    energy = Lerp(0.50f, 1.35f, dmgNorm);
+                    spread = Lerp(0.24f, 0.36f, dmgNorm);
+                    energy = Lerp(0.68f, 1.48f, dmgNorm);
                     sharpness = Lerp(0.85f, 0.95f, dmgNorm);
                     baseFreq = Lerp(125f, 168f, dmgNorm);
                     freqGlide = -35f;
-                    decayMs = Lerp(65f, 120f, dmgNorm);
+                    decayMs = Lerp(85f, 145f, dmgNorm);
                     wave = LH_WaveShape.Impulse;
                     hash = EffectTags.PlayerDamage_Slash;
                     break;
@@ -213,11 +211,11 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                 case DamageKind.Pierce:
                     baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
                     spread = Lerp(0.14f, 0.22f, dmgNorm);
-                    energy = Lerp(0.55f, 1.45f, dmgNorm);
+                    energy = Lerp(0.72f, 1.55f, dmgNorm);
                     sharpness = Lerp(0.88f, 0.98f, dmgNorm);
                     baseFreq = Lerp(135f, 188f, dmgNorm);
                     freqGlide = -45f;
-                    decayMs = Lerp(55f, 105f, dmgNorm);
+                    decayMs = Lerp(75f, 130f, dmgNorm);
                     wave = LH_WaveShape.Impulse;
                     hash = EffectTags.PlayerDamage_Pierce;
                     break;
@@ -227,22 +225,22 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     {
                         baseFlags = LH_Flags.BypassLimiter | LH_Flags.SuppressEms;
                         spread = Lerp(0.65f, 0.80f, dmgNorm);
-                        energy = Lerp(0.95f, 1.75f, dmgNorm);
+                        energy = Lerp(1.05f, 1.80f, dmgNorm);
                         sharpness = 0.65f;
                         baseFreq = Lerp(42f, 58f, dmgNorm);
                         freqGlide = -18f;
-                        decayMs = Lerp(150f, 260f, dmgNorm);
+                        decayMs = Lerp(160f, 265f, dmgNorm);
                         wave = LH_WaveShape.Sine;
                     }
                     else
                     {
                         baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
                         spread = Lerp(0.45f, 0.68f, dmgNorm);
-                        energy = Lerp(0.55f, 1.35f, dmgNorm);
+                        energy = Lerp(0.70f, 1.48f, dmgNorm);
                         sharpness = 0.72f;
                         baseFreq = Lerp(48f, 75f, dmgNorm);
                         freqGlide = -20f;
-                        decayMs = Lerp(95f, 170f, dmgNorm);
+                        decayMs = Lerp(105f, 180f, dmgNorm);
                         wave = LH_WaveShape.Triangle;
                     }
                     hash = EffectTags.PlayerDamage_Blunt;
@@ -357,7 +355,6 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         {
             if (!_config.Enabled || !_config.EnableDamage) return false;
 
-            _heartbeatDubPending = false;
             _wasUnderwater = false;
 
             _batch[0] = LH_EventPacket.CreateParametric(
@@ -383,31 +380,59 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         // 2. MELEE COMBAT, PARRY, SHIELD BLOCK, PUNCH, KICK, DISMEMBER, UNSTICK
         // ====================================================================
 
-        public bool EmitMeleeHit(HandMask hands, float impactSpeed, bool isMetalOrArmor, long nowMs)
+        /// <summary>
+        /// Emits outgoing melee hit feedback.
+        /// Tuned cleanly below incoming PlayerDamage (approx. 25-35% torso intensity on ERM vests,
+        /// crisp tactile kick on EMS arms) so hitting an enemy never feels as violent as taking a wound.
+        /// Static wall/environment collisions require a deliberate swing (>= MinWallImpactSpeed)
+        /// and stay strictly gentle and SuppressEms so walking into a wall never rattles the vest.
+        /// </summary>
+        public bool EmitMeleeHit(
+            HandMask hands,
+            float impactSpeed,
+            bool isMetalOrArmor,
+            long nowMs,
+            bool isStaticWorld = false)
         {
             if (!_config.Enabled || !_config.EnableMelee) return false;
             if (hands == HandMask.None) return false;
-            if (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed) || impactSpeed < MinMeleeImpactSpeed)
+
+            float minSpeed = isStaticWorld ? MinWallImpactSpeed : MinMeleeImpactSpeed;
+            if (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed) || impactSpeed < minSpeed)
             {
                 return false;
             }
 
-            bool emitLeft = (hands == HandMask.Left || hands == HandMask.Both) && (nowMs - _lastMeleeLeftMs >= MeleeCooldownMs);
-            bool emitRight = (hands == HandMask.Right || hands == HandMask.Both) && (nowMs - _lastMeleeRightMs >= MeleeCooldownMs);
+            long cooldown = isStaticWorld ? WallTapCooldownMs : MeleeCooldownMs;
+            bool emitLeft = (hands == HandMask.Left || hands == HandMask.Both) && (nowMs - _lastMeleeLeftMs >= cooldown);
+            bool emitRight = (hands == HandMask.Right || hands == HandMask.Both) && (nowMs - _lastMeleeRightMs >= cooldown);
             if (!emitLeft && !emitRight) return false;
 
             if (emitLeft) _lastMeleeLeftMs = nowMs;
             if (emitRight) _lastMeleeRightMs = nowMs;
 
-            float speedNorm = Clamp((impactSpeed - MinMeleeImpactSpeed) / 9.0f, 0.12f, 1.0f);
+            float speedNorm = Clamp((impactSpeed - minSpeed) / 8.5f, 0.12f, 1.0f);
             bool twoHanded = hands == HandMask.Both && emitLeft && emitRight;
 
-            LH_Flags armFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
-            float baseFreq = isMetalOrArmor ? Lerp(162f, 218f, speedNorm) : Lerp(88f, 138f, speedNorm);
-            float glide = isMetalOrArmor ? -40f : -28f;
-            float decay = isMetalOrArmor ? Lerp(45f, 88f, speedNorm) : Lerp(52f, 105f, speedNorm);
-            float sharpness = isMetalOrArmor ? 0.92f : 0.80f;
-            float energy = Lerp(0.32f, 1.15f, speedNorm) * (twoHanded ? 0.90f : 1.0f);
+            LH_Flags armFlags = isStaticWorld
+                ? LH_Flags.SuppressEms
+                : ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+
+            float baseFreq = isMetalOrArmor ? Lerp(162f, 218f, speedNorm) : Lerp(92f, 140f, speedNorm);
+            float glide = isMetalOrArmor ? -40f : -26f;
+            float decay = isStaticWorld
+                ? Lerp(26f, 40f, speedNorm)
+                : (isMetalOrArmor ? Lerp(30f, 52f, speedNorm) : Lerp(32f, 56f, speedNorm));
+            float sharpness = isMetalOrArmor ? 0.90f : 0.78f;
+            float energy = isStaticWorld
+                ? Lerp(0.10f, 0.22f, speedNorm)
+                : (isMetalOrArmor ? Lerp(0.20f, 0.44f, speedNorm) : Lerp(0.16f, 0.38f, speedNorm));
+
+            if (twoHanded)
+            {
+                energy *= 0.85f;
+            }
+
             LH_WaveShape wave = isMetalOrArmor ? LH_WaveShape.Impulse : LH_WaveShape.Triangle;
 
             int count = 0;
@@ -419,7 +444,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     armFlags,
                     arm.X, arm.Y, arm.Z,
-                    0.26f,
+                    0.22f,
                     ScaleEnergy(energy),
                     sharpness,
                     baseFreq,
@@ -437,7 +462,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     armFlags,
                     arm.X, arm.Y, arm.Z,
-                    0.26f,
+                    0.22f,
                     ScaleEnergy(energy),
                     sharpness,
                     baseFreq,
@@ -447,20 +472,20 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     isMetalOrArmor ? EffectTags.MeleeHitMetal_Right : EffectTags.MeleeHit_Right);
             }
 
-            // Two-handed strike: add a subtle shoulder/collarbone kinetic transfer on Torso (SuppressEms)
-            if (twoHanded)
+            // Two-handed combat strike: subtle shoulder/collarbone kinetic transfer (skip on wall taps)
+            if (twoHanded && !isStaticWorld)
             {
                 _batch[count++] = LH_EventPacket.CreateParametric(
                     LH_BusID.WeaponRecoil,
                     LH_ZoneHint.Torso,
                     LH_Flags.SuppressEms,
-                    0.0f, 0.58f, 0.88f,
-                    0.42f,
-                    ScaleEnergy(energy * 0.42f),
-                    0.65f,
-                    isMetalOrArmor ? 115f : 68f,
-                    -18f,
-                    Math.Max(60f, decay * 0.95f),
+                    0.0f, 0.60f, 0.88f,
+                    0.34f,
+                    ScaleEnergy(energy * 0.35f),
+                    0.62f,
+                    isMetalOrArmor ? 115f : 72f,
+                    -16f,
+                    44.0f,
                     LH_WaveShape.Triangle,
                     isMetalOrArmor ? EffectTags.MeleeHitMetal_TwoHanded : EffectTags.MeleeHit_TwoHanded);
             }
@@ -482,38 +507,24 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
             float norm = Clamp((impactSpeed - MinPunchImpactSpeed) / 7.5f, 0.18f, 1.0f);
             TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
-            TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
             uint hash = isLeft ? EffectTags.PunchHit_Left : EffectTags.PunchHit_Right;
 
+            // Single crisp hand-zone pulse (avoids double-stacking onto the same vest shoulder)
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.WeaponRecoil,
                 hand.ZoneHint,
                 ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms),
                 hand.X, hand.Y, hand.Z,
-                0.24f,
-                ScaleEnergy(Lerp(0.42f, 1.20f, norm)),
-                0.86f,
-                Lerp(72f, 118f, norm),
-                -26f,
-                Lerp(55f, 105f, norm),
+                0.22f,
+                ScaleEnergy(Lerp(0.18f, 0.42f, norm)),
+                0.84f,
+                Lerp(78f, 122f, norm),
+                -24f,
+                Lerp(36f, 60f, norm),
                 LH_WaveShape.Impulse,
                 hash);
 
-            _batch[1] = LH_EventPacket.CreateParametric(
-                LH_BusID.WeaponRecoil,
-                arm.ZoneHint,
-                LH_Flags.SuppressEms,
-                arm.X, arm.Y, arm.Z,
-                0.30f,
-                ScaleEnergy(Lerp(0.28f, 0.72f, norm)),
-                0.68f,
-                Lerp(58f, 88f, norm),
-                -18f,
-                Lerp(65f, 110f, norm),
-                LH_WaveShape.Triangle,
-                hash);
-
-            return _transport.SendBatch(_batch, 2);
+            return _transport.SendBatch(_batch, 1);
         }
 
         public bool EmitKickHit(float impactSpeed, long nowMs)
@@ -526,18 +537,19 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             if (nowMs - _lastKickMs < KickCooldownMs) return false;
             _lastKickMs = nowMs;
 
-            float norm = Clamp((impactSpeed - MinKickImpactSpeed) / 7.5f, 0.25f, 1.0f);
+            float norm = Clamp((impactSpeed - MinKickImpactSpeed) / 7.5f, 0.20f, 1.0f);
+            // Accounts for PlayerLite's 1.30x Feet FleshEqualizer boost
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.WeaponRecoil,
                 LH_ZoneHint.Feet,
                 LH_Flags.SuppressEms,
                 0.0f, TcsProjector.FeetY, 0.60f,
-                0.45f,
-                ScaleEnergy(Lerp(0.50f, 1.25f, norm)),
-                0.76f,
+                0.40f,
+                ScaleEnergy(Lerp(0.22f, 0.48f, norm)),
+                0.74f,
                 Lerp(55f, 82f, norm),
-                -22f,
-                Lerp(75f, 130f, norm),
+                -20f,
+                Lerp(55f, 88f, norm),
                 LH_WaveShape.Triangle,
                 EffectTags.KickHit);
 
@@ -562,12 +574,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     flags,
                     arm.X, arm.Y, arm.Z,
-                    0.28f,
-                    ScaleEnergy(0.95f),
-                    0.94f,
+                    0.24f,
+                    ScaleEnergy(0.44f),
+                    0.92f,
                     155.0f,
                     -55.0f,
-                    72.0f,
+                    52.0f,
                     LH_WaveShape.Impulse,
                     EffectTags.MeleeDismember_Left);
             }
@@ -580,12 +592,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     flags,
                     arm.X, arm.Y, arm.Z,
-                    0.28f,
-                    ScaleEnergy(0.95f),
-                    0.94f,
+                    0.24f,
+                    ScaleEnergy(0.44f),
+                    0.92f,
                     155.0f,
                     -55.0f,
-                    72.0f,
+                    52.0f,
                     LH_WaveShape.Impulse,
                     EffectTags.MeleeDismember_Right);
             }
@@ -614,12 +626,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     hand.ZoneHint,
                     LH_Flags.SuppressEms,
                     hand.X, hand.Y, hand.Z,
-                    0.22f,
-                    ScaleEnergy(0.36f),
-                    0.70f,
+                    0.20f,
+                    ScaleEnergy(0.22f),
+                    0.68f,
                     95.0f,
-                    25.0f,
-                    58.0f,
+                    22.0f,
+                    42.0f,
                     LH_WaveShape.Triangle,
                     EffectTags.WeaponUnstick_Left);
             }
@@ -632,12 +644,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     hand.ZoneHint,
                     LH_Flags.SuppressEms,
                     hand.X, hand.Y, hand.Z,
-                    0.22f,
-                    ScaleEnergy(0.36f),
-                    0.70f,
+                    0.20f,
+                    ScaleEnergy(0.22f),
+                    0.68f,
                     95.0f,
-                    25.0f,
-                    58.0f,
+                    22.0f,
+                    42.0f,
                     LH_WaveShape.Triangle,
                     EffectTags.WeaponUnstick_Right);
             }
@@ -662,10 +674,10 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
             LH_Flags armFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
             float baseFreq = isShield ? Lerp(65f, 98f, norm) : Lerp(172f, 225f, norm);
-            float glide = isShield ? -24f : -50f;
-            float decay = isShield ? Lerp(85f, 150f, norm) : Lerp(55f, 105f, norm);
-            float energy = isShield ? Lerp(0.55f, 1.30f, norm) : Lerp(0.45f, 1.15f, norm);
-            float sharpness = isShield ? 0.78f : 0.94f;
+            float glide = isShield ? -24f : -48f;
+            float decay = isShield ? Lerp(60f, 98f, norm) : Lerp(40f, 68f, norm);
+            float energy = isShield ? Lerp(0.32f, 0.68f, norm) : Lerp(0.26f, 0.56f, norm);
+            float sharpness = isShield ? 0.78f : 0.92f;
             LH_WaveShape wave = isShield ? LH_WaveShape.Triangle : LH_WaveShape.Impulse;
 
             int count = 0;
@@ -677,7 +689,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     armFlags,
                     arm.X, arm.Y, arm.Z,
-                    isShield ? 0.36f : 0.26f,
+                    isShield ? 0.30f : 0.24f,
                     ScaleEnergy(energy),
                     sharpness,
                     baseFreq,
@@ -695,7 +707,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     arm.ZoneHint,
                     armFlags,
                     arm.X, arm.Y, arm.Z,
-                    isShield ? 0.36f : 0.26f,
+                    isShield ? 0.30f : 0.24f,
                     ScaleEnergy(energy),
                     sharpness,
                     baseFreq,
@@ -712,45 +724,47 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         // 3. ARCHERY (BowDraw & BowRelease)
         // ====================================================================
 
+        /// <summary>
+        /// Emits subtle, balanced upper-back + front-shoulder draw tension (SuppressEms)
+        /// instead of hammering only the front chest via ArmZ=+0.25 fallback.
+        /// </summary>
         public bool TickBowDraw(float pullRatio, long nowMs)
         {
             if (!_config.Enabled || !_config.EnableBow) return false;
-            if (float.IsNaN(pullRatio) || float.IsInfinity(pullRatio) || pullRatio < 0.08f) return false;
+            if (float.IsNaN(pullRatio) || float.IsInfinity(pullRatio) || pullRatio < 0.10f) return false;
             if (nowMs - _lastBowDrawMs < BowDrawPulseIntervalMs) return false;
             _lastBowDrawMs = nowMs;
 
-            float t = Clamp(pullRatio, 0.08f, 1.0f);
-            float energy = Lerp(0.10f, 0.38f, t);
-            float freq = Lerp(55f, 115f, t);
+            float t = Clamp(pullRatio, 0.10f, 1.0f);
+            float freq = Lerp(58f, 108f, t);
 
-            TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
-            TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
-
+            // Primary gentle tension across upper back / shoulder blades (Z = -0.95)
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.UiFeedback,
-                leftArm.ZoneHint,
+                LH_ZoneHint.Torso,
                 LH_Flags.SuppressEms,
-                leftArm.X, leftArm.Y, leftArm.Z,
-                0.24f,
-                ScaleEnergy(energy),
-                0.35f,
+                0.0f, 0.58f, -0.95f,
+                0.45f,
+                ScaleEnergy(Lerp(0.07f, 0.18f, t)),
+                0.30f,
                 freq,
-                8f,
-                65f,
+                6f,
+                48f,
                 LH_WaveShape.Triangle,
                 EffectTags.BowDraw);
 
+            // Subtle balancing tension across upper front chest/shoulders (Z = +0.92)
             _batch[1] = LH_EventPacket.CreateParametric(
                 LH_BusID.UiFeedback,
-                rightArm.ZoneHint,
+                LH_ZoneHint.Torso,
                 LH_Flags.SuppressEms,
-                rightArm.X, rightArm.Y, rightArm.Z,
-                0.24f,
-                ScaleEnergy(energy),
-                0.35f,
+                0.0f, 0.52f, 0.92f,
+                0.40f,
+                ScaleEnergy(Lerp(0.05f, 0.12f, t)),
+                0.30f,
                 freq,
-                8f,
-                65f,
+                6f,
+                42f,
                 LH_WaveShape.Triangle,
                 EffectTags.BowDraw);
 
@@ -766,18 +780,18 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             TcsHitPoint bowArm = TcsProjector.GetArmAnchor(bowHandIsLeft);
             TcsHitPoint stringHand = TcsProjector.GetHandAnchor(!bowHandIsLeft);
 
-            // Bow hand gets primary elastic snap
+            // Bow hand gets crisp elastic snap
             _batch[0] = LH_EventPacket.CreateParametric(
                 LH_BusID.WeaponRecoil,
                 bowArm.ZoneHint,
                 flags,
                 bowArm.X, bowArm.Y, bowArm.Z,
-                0.26f,
-                ScaleEnergy(Lerp(0.45f, 0.98f, t)),
+                0.24f,
+                ScaleEnergy(Lerp(0.22f, 0.44f, t)),
                 0.90f,
                 148.0f,
                 -42.0f,
-                82.0f,
+                52.0f,
                 LH_WaveShape.Impulse,
                 EffectTags.BowRelease);
 
@@ -787,12 +801,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                 stringHand.ZoneHint,
                 flags,
                 stringHand.X, stringHand.Y, stringHand.Z,
-                0.20f,
-                ScaleEnergy(Lerp(0.30f, 0.62f, t)),
+                0.18f,
+                ScaleEnergy(Lerp(0.14f, 0.28f, t)),
                 0.88f,
                 172.0f,
                 -35.0f,
-                48.0f,
+                36.0f,
                 LH_WaveShape.Impulse,
                 EffectTags.BowRelease);
 
@@ -1262,65 +1276,44 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         // 6. VITALS & ENVIRONMENT (Heartbeat, Focus, Landing, Water/Drowning)
         // ====================================================================
 
+        /// <summary>
+        /// Single crisp ERM-friendly heartbeat pulse per beat at (-0.30, 0.65, 0.95) when HP &lt; 30%.
+        /// Avoids double-pulse lub-dub mechanical smearing on ERM motors (68 BPM at 30% HP -> 112 BPM near 0% HP).
+        /// </summary>
         public bool TickHeartbeat(float currentHealth, float maxHealth, bool isDead, long nowMs)
         {
             if (!_config.Enabled || !_config.EnableVitalsAndEnv || isDead || maxHealth <= 0.01f)
             {
-                _heartbeatDubPending = false;
                 return false;
             }
 
             float hpRatio = currentHealth / maxHealth;
             if (float.IsNaN(hpRatio) || hpRatio <= 0f || hpRatio >= 0.30f)
             {
-                _heartbeatDubPending = false;
                 return false;
             }
 
             TcsHitPoint heart = TcsProjector.GetHeartAnchor();
             float urgency = Clamp((0.30f - hpRatio) / 0.30f, 0.0f, 1.0f); // 0 at 30% HP -> 1 near 0% HP
 
-            // Emit pending "dub" 175 ms after "lub"
-            if (_heartbeatDubPending && (nowMs - _lastHeartbeatLubMs >= HeartbeatDubDelayMs))
+            // Single clean beat: 68 BPM (882 ms) at 30% HP -> 112 BPM (535 ms) near 0% HP
+            float bpm = Lerp(68f, 112f, urgency);
+            long periodMs = (long)(60000.0f / bpm);
+            if (nowMs - _lastHeartbeatMs >= periodMs)
             {
-                _heartbeatDubPending = false;
-                float dubUrgency = Clamp((0.30f - _heartbeatPendingHpRatio) / 0.30f, 0.0f, 1.0f);
+                _lastHeartbeatMs = nowMs;
+
                 _batch[0] = LH_EventPacket.CreateParametric(
                     LH_BusID.PlayerVitals,
                     LH_ZoneHint.Torso,
                     LH_Flags.SuppressEms,
                     heart.X, heart.Y, heart.Z,
                     0.24f,
-                    ScaleEnergy(Lerp(0.18f, 0.44f, dubUrgency)),
-                    0.42f,
-                    68.0f,
-                    -10.0f,
-                    75.0f,
-                    LH_WaveShape.Sine,
-                    EffectTags.Heartbeat);
-                return _transport.SendBatch(_batch, 1);
-            }
-
-            // Dynamic BPM: 72 BPM (833 ms) at 30% HP -> 132 BPM (455 ms) near 0% HP
-            float bpm = Lerp(72f, 132f, urgency);
-            long periodMs = (long)(60000.0f / bpm);
-            if (nowMs - _lastHeartbeatLubMs >= periodMs)
-            {
-                _lastHeartbeatLubMs = nowMs;
-                _heartbeatDubPending = true;
-                _heartbeatPendingHpRatio = hpRatio;
-
-                _batch[0] = LH_EventPacket.CreateParametric(
-                    LH_BusID.PlayerVitals,
-                    LH_ZoneHint.Torso,
-                    LH_Flags.SuppressEms,
-                    heart.X, heart.Y, heart.Z,
-                    0.26f,
-                    ScaleEnergy(Lerp(0.24f, 0.58f, urgency)),
-                    0.50f,
+                    ScaleEnergy(Lerp(0.24f, 0.48f, urgency)),
+                    0.55f,
                     52.0f,
-                    -12.0f,
-                    95.0f,
+                    -10.0f,
+                    68.0f,
                     LH_WaveShape.Sine,
                     EffectTags.Heartbeat);
                 return _transport.SendBatch(_batch, 1);
@@ -1341,11 +1334,11 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                 LH_Flags.SuppressEms,
                 0.0f, 0.10f, 0.0f,
                 1.20f,
-                ScaleEnergy(enteringSlowMo ? 0.52f : 0.40f),
+                ScaleEnergy(enteringSlowMo ? 0.45f : 0.34f),
                 0.28f,
                 enteringSlowMo ? 62f : 38f,
                 enteringSlowMo ? -26f : 28f,
-                enteringSlowMo ? 175f : 135f,
+                enteringSlowMo ? 160f : 120f,
                 LH_WaveShape.Sine,
                 enteringSlowMo ? EffectTags.FocusEnter : EffectTags.FocusExit);
 
@@ -1362,20 +1355,21 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             if (nowMs - _lastLandMs < LandCooldownMs) return false;
             _lastLandMs = nowMs;
 
-            float norm = Clamp((verticalSpeedAbs - MinLandingSpeed) / 9.5f, 0.15f, 1.0f);
+            float norm = Clamp((verticalSpeedAbs - MinLandingSpeed) / 8.5f, 0.15f, 1.0f);
             int count = 0;
 
+            // Accounts for PlayerLite's 1.30x Feet FleshEqualizer boost
             _batch[count++] = LH_EventPacket.CreateParametric(
                 LH_BusID.Environment,
                 LH_ZoneHint.Feet,
                 LH_Flags.SuppressEms,
                 0.0f, TcsProjector.FeetY, 0.0f,
-                0.55f,
-                ScaleEnergy(Lerp(0.32f, 1.20f, norm)),
-                0.72f,
-                Lerp(58f, 36f, norm),
+                0.50f,
+                ScaleEnergy(Lerp(0.18f, 0.62f, norm)),
+                0.68f,
+                Lerp(58f, 38f, norm),
                 -14f,
-                Lerp(75f, 175f, norm),
+                Lerp(60f, 130f, norm),
                 LH_WaveShape.Triangle,
                 EffectTags.LandImpact);
 
@@ -1386,12 +1380,12 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                     LH_ZoneHint.Torso,
                     LH_Flags.SuppressEms,
                     0.0f, -0.58f, 0.0f,
-                    0.85f,
-                    ScaleEnergy(Lerp(0.38f, 0.95f, norm)),
-                    0.62f,
+                    0.75f,
+                    ScaleEnergy(Lerp(0.24f, 0.60f, norm)),
+                    0.58f,
                     44f,
                     -14f,
-                    155f,
+                    125f,
                     LH_WaveShape.Sine,
                     EffectTags.LandImpact);
             }

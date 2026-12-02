@@ -132,24 +132,40 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             var cfg = new LhModConfig();
             var synth = new BasHapticSynthesizer(tx, cfg);
 
-            // Below min velocity (1.4 m/s) -> ignored
-            Assert.False(synth.EmitMeleeHit(HandMask.Right, 1.2f, false, 1000));
+            // Below min velocity (1.6 m/s) -> ignored
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 1.4f, false, 1000));
             Assert.Empty(tx.Batches);
 
-            // Valid right-hand flesh hit
-            Assert.True(synth.EmitMeleeHit(HandMask.Right, 4.5f, false, 1000));
+            // Walking into a static wall holding a sword (3.2 m/s < 4.0 m/s) -> ZERO vibration!
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 3.2f, false, 1000, isStaticWorld: true));
+            Assert.Empty(tx.Batches);
+
+            // Deliberate hard swing into static wall (6.0 m/s) -> strictly SuppressEms and ultra-gentle (<= 0.22)
+            Assert.True(synth.EmitMeleeHit(HandMask.Right, 6.0f, false, 1000, isStaticWorld: true));
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(tx.LastBatch[0].energy <= 0.22f);
+
+            // Valid right-hand flesh hit (after wall cooldown) -> clearly weaker than incoming sword wound!
+            Assert.True(synth.EmitMeleeHit(HandMask.Right, 5.5f, false, 1200));
             Assert.Single(tx.LastBatch);
             Assert.Equal(EffectTags.MeleeHit_Right, tx.LastBatch[0].effect_hash);
             Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[0].zone_hint);
+            float outgoingMeleeEnergy = tx.LastBatch[0].energy;
+
+            var frontTorso = new TcsHitPoint(0f, 0.2f, 1f, LH_ZoneHint.Torso, false);
+            Assert.True(synth.EmitPlayerDamage(in frontTorso, DamageKind.Slash, 20f, 100f, false, false, 1200));
+            float incomingSlashEnergy = tx.LastBatch[0].energy;
+            Assert.True(outgoingMeleeEnergy < incomingSlashEnergy * 0.45f,
+                $"Outgoing melee ({outgoingMeleeEnergy}) must be clearly gentler than incoming slash ({incomingSlashEnergy})");
 
             // Anti-spam cooldown: 20ms later on same hand -> blocked; left hand is independent -> allowed!
-            Assert.False(synth.EmitMeleeHit(HandMask.Right, 6.0f, false, 1020));
-            Assert.True(synth.EmitMeleeHit(HandMask.Left, 5.0f, isMetalOrArmor: true, 1020));
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 6.0f, false, 1220));
+            Assert.True(synth.EmitMeleeHit(HandMask.Left, 5.0f, isMetalOrArmor: true, 1220));
             Assert.Equal(EffectTags.MeleeHitMetal_Left, tx.LastBatch[0].effect_hash);
             Assert.InRange(tx.LastBatch[0].base_freq_hz, 160f, 220f);
 
             // Two-handed strike after cooldown -> 3-packet single batch (LeftArm + RightArm + Torso)
-            Assert.True(synth.EmitMeleeHit(HandMask.Both, 7.0f, false, 1100));
+            Assert.True(synth.EmitMeleeHit(HandMask.Both, 7.0f, false, 1400));
             Assert.Equal(3, tx.LastBatch.Length);
             Assert.Equal(LH_ZoneHint.ArmLeft, tx.LastBatch[0].zone_hint);
             Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[1].zone_hint);
@@ -157,24 +173,25 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True((tx.LastBatch[2].flags & LH_Flags.SuppressEms) != 0);
 
             // Parry, Shield block, Dismember, Unstick, Punch, Kick
-            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Right, isShield: false, 5.0f, 1200));
+            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Right, isShield: false, 5.0f, 1500));
             Assert.Equal(EffectTags.MeleeParry_Right, tx.LastBatch[0].effect_hash);
             Assert.True((tx.LastBatch[0].flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) != 0);
 
-            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Left, isShield: true, 6.0f, 1200));
+            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Left, isShield: true, 6.0f, 1500));
             Assert.Equal(EffectTags.ShieldBlock_Left, tx.LastBatch[0].effect_hash);
 
-            Assert.True(synth.EmitMeleeDismember(HandMask.Right, 1300));
+            Assert.True(synth.EmitMeleeDismember(HandMask.Right, 1600));
             Assert.Equal(EffectTags.MeleeDismember_Right, tx.LastBatch[0].effect_hash);
 
-            Assert.True(synth.EmitWeaponUnstick(HandMask.Left, 1300));
+            Assert.True(synth.EmitWeaponUnstick(HandMask.Left, 1600));
             Assert.Equal(EffectTags.WeaponUnstick_Left, tx.LastBatch[0].effect_hash);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
 
-            Assert.True(synth.EmitPunchHit(isLeft: true, 4.0f, 1400));
+            Assert.True(synth.EmitPunchHit(isLeft: true, 4.0f, 1700));
+            Assert.Single(tx.LastBatch);
             Assert.Equal(EffectTags.PunchHit_Left, tx.LastBatch[0].effect_hash);
 
-            Assert.True(synth.EmitKickHit(5.0f, 1400));
+            Assert.True(synth.EmitKickHit(5.0f, 1700));
             Assert.Equal(EffectTags.KickHit, tx.LastBatch[0].effect_hash);
             Assert.Equal(LH_ZoneHint.Feet, tx.LastBatch[0].zone_hint);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
@@ -225,10 +242,14 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.TickWeaponImbue(true, SpellElement.Fire, 0.6f, 2000));
             Assert.Equal(EffectTags.WeaponImbue_Left, tx.LastBatch[0].effect_hash);
 
-            // Bow
+            // Bow: balanced gentle upper-back + front tension (NOT front-only blast!)
             Assert.True(synth.TickBowDraw(0.6f, 2000));
             Assert.Equal(2, tx.LastBatch.Length);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(tx.LastBatch[0].entry_pos_z < -0.5f, "Primary bow draw tension should engage upper back");
+            Assert.True(tx.LastBatch[1].entry_pos_z > 0.5f, "Secondary bow draw tension balances upper front");
+            Assert.True(tx.LastBatch[0].energy <= 0.20f && tx.LastBatch[1].energy <= 0.14f, "Bow draw must stay gentle");
+            Assert.True(tx.LastBatch[0].energy > tx.LastBatch[1].energy, "Upper back tension leads front chest");
             Assert.True(synth.EmitBowRelease(bowHandIsLeft: true, 0.85f));
             Assert.Equal(2, tx.LastBatch.Length);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
@@ -246,20 +267,21 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.Equal(EffectTags.HealPotion, tx.LastBatch[0].effect_hash);
             Assert.True(synth.EmitFocusTransition(true, 2000));
             Assert.Equal(EffectTags.FocusEnter, tx.LastBatch[0].effect_hash);
+            Assert.False(synth.EmitLandImpact(3.0f, 2000)); // Below 3.8 m/s threshold -> ignored!
             Assert.True(synth.EmitLandImpact(8.0f, 2000));
             Assert.Equal(2, tx.LastBatch.Length); // Heavy drop: Feet + lower Torso
             Assert.True(synth.EmitWaterSplash(4.0f, 2000));
             Assert.Equal(EffectTags.WaterSplash, tx.LastBatch[0].effect_hash);
 
-            // Heartbeat: silent at 50% HP, fires lub & dub at 15% HP at exact (-0.30, 0.65, 0.95)
+            // Heartbeat: silent at 50% HP, single crisp ERM-friendly beat at (-0.30, 0.65, 0.95) with NO overlapping dub!
             Assert.False(synth.TickHeartbeat(50f, 100f, false, 3000));
-            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3000)); // lub
+            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3000));
             Assert.Equal(EffectTags.Heartbeat, tx.LastBatch[0].effect_hash);
             Assert.Equal(-0.30f, tx.LastBatch[0].entry_pos_x, 4);
             Assert.Equal(0.65f, tx.LastBatch[0].entry_pos_y, 4);
             Assert.Equal(0.95f, tx.LastBatch[0].entry_pos_z, 4);
-            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3180)); // dub 180ms later
-            Assert.Equal(68.0f, tx.LastBatch[0].base_freq_hz, 2);
+            Assert.False(synth.TickHeartbeat(15f, 100f, false, 3180)); // NO overlapping second pulse 180ms later!
+            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3700));  // Clean next beat after ~667ms (90 BPM)
 
             // EnableEmsHints = false converts PreferEms -> SuppressEms everywhere!
             cfg.EnableEmsHints = false;
@@ -314,13 +336,13 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             synth.ResetState();
             tx.Clear();
 
-            // At 28% HP (~76 BPM -> ~789ms period): lub at 1000, dub at 1180, NO lub yet at 1500
+            // At 28% HP (~71 BPM -> ~845ms period): beat at 1000, silent at 1580
             Assert.True(synth.TickHeartbeat(28f, 100f, false, 1000));
-            Assert.True(synth.TickHeartbeat(28f, 100f, false, 1180));
-            Assert.False(synth.TickHeartbeat(28f, 100f, false, 1500));
+            Assert.False(synth.TickHeartbeat(28f, 100f, false, 1180));
+            Assert.False(synth.TickHeartbeat(28f, 100f, false, 1580));
 
-            // At 2% HP (~128 BPM -> ~469ms period): lub fires at 1500!
-            Assert.True(synth.TickHeartbeat(2f, 100f, false, 1500));
+            // At 2% HP (~109 BPM -> ~550ms period): beat fires cleanly at 1580!
+            Assert.True(synth.TickHeartbeat(2f, 100f, false, 1580));
 
             // Underwater: first frame arms timer, pulse fires at +1900ms, accelerates after 15s submerged
             Assert.False(synth.TickUnderwater(true, false, 10000));

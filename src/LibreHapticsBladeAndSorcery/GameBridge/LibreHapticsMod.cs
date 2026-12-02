@@ -48,7 +48,11 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
         // Continuous state tracking (zero GC allocations per frame)
         private BowString _activeBowString;
+        private float _lastBowPullRatio;
+        private long _lastBowFullHoldMs = -10000L;
         private bool _wasInSlowMo;
+        private bool _isAirborne;
+        private long _airborneStartMs;
         private float _prevImbueEnergyLeft;
         private float _prevImbueEnergyRight;
         private Item _prevImbueItemLeft;
@@ -124,7 +128,25 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             // 2. Underwater resistance / drowning pulse
             _synth.TickUnderwater(_boundCreature.eyesUnderwater, isDead, nowMs);
 
-            // 3. Focus / Slow-Motion transitions
+            // 3. Track actual airborne state so wall bumps / steps never fake-trigger LandImpact
+            Locomotion activeLoco = _boundPlayerLocomotion ?? _boundLocomotion;
+            if (activeLoco != null)
+            {
+                if (!activeLoco.isGrounded)
+                {
+                    if (!_isAirborne)
+                    {
+                        _isAirborne = true;
+                        _airborneStartMs = nowMs;
+                    }
+                }
+                else
+                {
+                    _isAirborne = false;
+                }
+            }
+
+            // 4. Focus / Slow-Motion transitions
             var smState = TimeManager.slowMotionState;
             bool inSlowMo = smState == TimeManager.SlowMotionState.Starting || smState == TimeManager.SlowMotionState.Running;
             if (inSlowMo != _wasInSlowMo)
@@ -135,16 +157,36 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
             if (isDead) return;
 
-            // 4. Bow draw continuous tension
+            // 5. Bow draw: delta-driven gentle tension while actively drawing (plus subtle hold cue near full draw)
             if (_activeBowString != null)
             {
-                if (_activeBowString.isPulling && _activeBowString.currentPullRatio > 0.08f)
+                if (_activeBowString.isPulling && _activeBowString.currentPullRatio > 0.10f)
                 {
-                    _synth.TickBowDraw(_activeBowString.currentPullRatio, nowMs);
+                    float pull = _activeBowString.currentPullRatio;
+                    if (pull >= _lastBowPullRatio + 0.07f)
+                    {
+                        if (_synth.TickBowDraw(pull, nowMs))
+                        {
+                            _lastBowPullRatio = pull;
+                            _lastBowFullHoldMs = nowMs;
+                        }
+                    }
+                    else if (pull < _lastBowPullRatio - 0.03f)
+                    {
+                        _lastBowPullRatio = pull;
+                    }
+                    else if (pull >= 0.85f && (nowMs - _lastBowFullHoldMs >= 420L))
+                    {
+                        if (_synth.TickBowDraw(pull * 0.65f, nowMs))
+                        {
+                            _lastBowFullHoldMs = nowMs;
+                        }
+                    }
                 }
                 else if (!_activeBowString.isPulling)
                 {
                     _activeBowString = null;
+                    _lastBowPullRatio = 0f;
                 }
             }
 
@@ -342,6 +384,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             UnbindAllHeldItems();
             _activeBowString = null;
+            _lastBowPullRatio = 0f;
+            _isAirborne = false;
             _prevImbueItemLeft = null;
             _prevImbueItemRight = null;
             _prevImbueEnergyLeft = 0f;
@@ -561,7 +605,10 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (ci.ignoreDamage) return;
 
             float dmg = ci.damageStruct.damage;
-            if (dmg <= 0.01f) return;
+            if (dmg < 0.5f) return;
+
+            // Ignore self-ragdoll micro-scrapes
+            if (ci.sourceColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
 
             UnityMathExtensions.GetPlayerTorsoFrame(_boundCreature, out Vec3 torsoCenter, out Vec3 playerForward, out float torsoHalfHeight);
 
@@ -683,11 +730,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             float speed = ci.impactVelocity.magnitude;
             long nowMs = GetMonotonicMs();
 
-            // Check if this held item is a Shield receiving an attack or colliding solidly
+            // Distinguish static world geometry (walls/floors/pillars) from enemies/weapons/props/breakables
+            bool isStaticWorld = otherGroup == null || otherGroup.collisionHandler == null;
+
+            // Check if this held item is a Shield receiving an attack or colliding solidly with an enemy/weapon
             bool isShield = heldItem.data != null && heldItem.data.type == ItemData.Type.Shield;
-            if (isShield && speed >= BasHapticSynthesizer.MinMeleeImpactSpeed)
+            if (isShield && !isStaticWorld && speed >= BasHapticSynthesizer.MinMeleeImpactSpeed)
             {
-                bool hitByWeaponOrEnemy = otherGroup?.collisionHandler?.isItem == true
+                bool hitByWeaponOrEnemy = otherGroup.collisionHandler.isItem
                     || (otherCreature != null && otherCreature != _boundCreature);
                 if (hitByWeaponOrEnemy)
                 {
@@ -696,11 +746,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 }
             }
 
-            bool isMetal = IsMetalCollision(otherMaterial, otherGroup, ci);
-            if (_synth.EmitMeleeHit(hands, speed, isMetal, nowMs))
+            bool isMetal = !isStaticWorld && IsMetalCollision(otherMaterial, otherGroup, ci);
+            if (_synth.EmitMeleeHit(hands, speed, isMetal, nowMs, isStaticWorld))
             {
-                if (hands == HandMask.Left || hands == HandMask.Both) _lastMeleeHitTimeLeftMs = nowMs;
-                if (hands == HandMask.Right || hands == HandMask.Both) _lastMeleeHitTimeRightMs = nowMs;
+                if (!isStaticWorld)
+                {
+                    if (hands == HandMask.Left || hands == HandMask.Both) _lastMeleeHitTimeLeftMs = nowMs;
+                    if (hands == HandMask.Right || hands == HandMask.Both) _lastMeleeHitTimeRightMs = nowMs;
+                }
             }
         }
 
@@ -780,6 +833,12 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (hand.creature != _boundCreature) return;
             if (hit.targetColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
 
+            // Ignore punching/brushing static walls; trigger on creatures, items, or breakables
+            bool hitEntity = hit.targetColliderGroup?.collisionHandler?.isRagdollPart == true
+                          || hit.targetColliderGroup?.collisionHandler?.isItem == true
+                          || hit.targetColliderGroup?.collisionHandler?.isBreakable == true;
+            if (!hitEntity) return;
+
             bool isLeft = hand.side == Side.Left;
             _synth.EmitPunchHit(isLeft, hit.impactVelocity.magnitude, GetMonotonicMs());
         }
@@ -824,6 +883,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (_boundCreature != null && creature == _boundCreature)
             {
                 _activeBowString = bowString;
+                _lastBowPullRatio = bowString != null ? bowString.currentPullRatio : 0f;
             }
         }
 
@@ -832,6 +892,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (_boundCreature != null && creature == _boundCreature && _activeBowString == bowString)
             {
                 _activeBowString = null;
+                _lastBowPullRatio = 0f;
             }
         }
 
@@ -841,6 +902,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (hand.creature != _boundCreature) return;
 
             _activeBowString = null;
+            _lastBowPullRatio = 0f;
 
             // Determine which hand holds the bow vs the bowstring
             bool bowHandIsLeft = hand.side == Side.Right;
@@ -1032,9 +1094,19 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
         private void OnPlayerGround(Locomotion locomotion, Vector3 groundPoint, Vector3 velocity, Collider groundCollider)
         {
-            if (_synth == null) return;
-            float downSpeed = Mathf.Abs(velocity.y);
-            _synth.EmitLandImpact(downSpeed, GetMonotonicMs());
+            if (_synth == null || groundCollider == null) return;
+
+            long nowMs = GetMonotonicMs();
+            bool wasTrulyAirborne = _isAirborne && (nowMs - _airborneStartMs >= 220L);
+            _isAirborne = false;
+
+            if (!wasTrulyAirborne) return;
+
+            // Strictly downward impact velocity only (never upward/horizontal wall bumps!)
+            float downSpeed = -velocity.y;
+            if (downSpeed < BasHapticSynthesizer.MinLandingSpeed) return;
+
+            _synth.EmitLandImpact(downSpeed, nowMs);
         }
 
         private void OnPlayerWaterEnter()
