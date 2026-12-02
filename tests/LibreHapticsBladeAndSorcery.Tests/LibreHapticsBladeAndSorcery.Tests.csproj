@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>LibreHaptics.BladeAndSorcery.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <!-- Compile the pure Unity-independent core directly (single-DLL mod architecture, zero ThunderRoad.dll required for tests) -->
+  <ItemGroup>
+    <Compile Include="../../src/LibreHapticsBladeAndSorcery/Protocol/**/*.cs" LinkBase="Core/Protocol" />
+    <Compile Include="../../src/LibreHapticsBladeAndSorcery/Spatial/**/*.cs" LinkBase="Core/Spatial" />
+    <Compile Include="../../src/LibreHapticsBladeAndSorcery/Synthesis/**/*.cs" LinkBase="Core/Synthesis" />
+  </ItemGroup>
+</Project>

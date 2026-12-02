@@ -1,0 +1,66 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>10.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>LibreHapticsBladeAndSorcery</AssemblyName>
+    <RootNamespace>LibreHaptics.BladeAndSorcery</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>LibreHaptics for Blade &amp; Sorcery</Product>
+    <Company>LibreHaptics</Company>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <BasRefsDir Condition="'$(BasRefsDir)' == ''">$(MSBuildThisFileDirectory)../../refs</BasRefsDir>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="All" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="ThunderRoad">
+      <HintPath>$(BasRefsDir)/ThunderRoad.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(BasRefsDir)/UnityEngine.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(BasRefsDir)/UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>$(BasRefsDir)/UnityEngine.PhysicsModule.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+    <Reference Include="UnityEngine.AndroidJNIModule">
+      <HintPath>$(BasRefsDir)/UnityEngine.AndroidJNIModule.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+    <Reference Include="Unity.Mathematics" Condition="Exists('$(BasRefsDir)/Unity.Mathematics.dll')">
+      <HintPath>$(BasRefsDir)/Unity.Mathematics.dll</HintPath>
+      <Private>false</Private>
+      <SpecificVersion>false</SpecificVersion>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="VerifyBasRefsExist" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(BasRefsDir)/ThunderRoad.dll')"
+           Text="Missing $(BasRefsDir)/ThunderRoad.dll. Copy BladeAndSorcery_Data/Managed/*.dll (or generated Nomad stub DLLs) into refs/ before building the mod DLL. Note: unit tests run without refs/ via 'dotnet test tests/LibreHapticsBladeAndSorcery.Tests'." />
+  </Target>
+</Project>

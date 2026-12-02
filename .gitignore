@@ -1,0 +1,25 @@
+# Proprietary game reference DLLs (NEVER commit!)
+refs/
+*.dll
+*.pdb
+*.mdb
+*.apk
+*.obb
+*.bundle
+
+# Build & packaging outputs
+bin/
+obj/
+dist/
+out/
+*.zip
+*.sha256
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.DS_Store
+Thumbs.db

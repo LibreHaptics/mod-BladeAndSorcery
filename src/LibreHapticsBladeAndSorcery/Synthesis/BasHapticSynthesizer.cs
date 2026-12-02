@@ -1,0 +1,1553 @@
+using System;
+using LibreHaptics.BladeAndSorcery.Protocol;
+using LibreHaptics.BladeAndSorcery.Spatial;
+
+namespace LibreHaptics.BladeAndSorcery.Synthesis
+{
+    /// <summary>
+    /// Normalized damage archetype for Blade &amp; Sorcery player damage synthesis.
+    /// </summary>
+    public enum DamageKind
+    {
+        Slash = 0,
+        Pierce = 1,
+        Blunt = 2,
+        Lightning = 3,
+        Fire = 4,
+        Gravity = 5
+    }
+
+    /// <summary>
+    /// Normalized magic element classification (safe fallback to Generic for modded spells).
+    /// </summary>
+    public enum SpellElement
+    {
+        Generic = 0,
+        Fire = 1,
+        Lightning = 2,
+        Gravity = 3
+    }
+
+    /// <summary>
+    /// Hand grip mask for melee, parry, shield block, dismemberment, and unstick events.
+    /// </summary>
+    public enum HandMask
+    {
+        None = 0,
+        Left = 1,
+        Right = 2,
+        Both = 3
+    }
+
+    /// <summary>
+    /// AAA procedural haptic synthesizer for Blade &amp; Sorcery (ABI v1.1 + LHFX v1.1).
+    /// 100% pure C# with zero Unity/ThunderRoad dependencies, zero hot-path heap allocations,
+    /// deterministic monotonic rate-limiters, and strict ABI v1.1 EMS modality discipline.
+    /// </summary>
+    public sealed class BasHapticSynthesizer
+    {
+        // Anti-spam physics thresholds & cooldowns (milliseconds)
+        public const float MinMeleeImpactSpeed = 1.4f;
+        public const float MinPunchImpactSpeed = 1.5f;
+        public const float MinKickImpactSpeed = 1.5f;
+        public const float MinLandingSpeed = 2.5f;
+        public const float HeavyLandingSpeed = 6.5f;
+
+        private const long MeleeCooldownMs = 55L;
+        private const long ParryCooldownMs = 60L;
+        private const long DamageCooldownMs = 45L;
+        private const long DismemberCooldownMs = 90L;
+        private const long UnstickCooldownMs = 80L;
+        private const long KickCooldownMs = 110L;
+        private const long GrabCooldownMs = 65L;
+        private const long HolsterCooldownMs = 70L;
+        private const long HealCooldownMs = 220L;
+        private const long FocusCooldownMs = 120L;
+        private const long LandCooldownMs = 180L;
+        private const long WaterSplashCooldownMs = 350L;
+
+        private const long BowDrawPulseIntervalMs = 145L;
+        private const long SpellChargeIntervalMs = 135L;
+        private const long SpellSprayLightningIntervalMs = 85L;
+        private const long SpellMergeChargeIntervalMs = 130L;
+        private const long TelekinesisHoldIntervalMs = 170L;
+        private const long WeaponImbueIntervalMs = 150L;
+        private const long HeartbeatDubDelayMs = 175L;
+
+        private readonly ILhTransport _transport;
+        private readonly LhModConfig _config;
+        private readonly LH_EventPacket[] _batch = new LH_EventPacket[LH_IpcConstants.MaxBatchPackets];
+
+        // Monotonic cooldown timestamps
+        private readonly long[] _lastDamageByKindMs = new long[6];
+        private long _lastMeleeLeftMs = -1000L;
+        private long _lastMeleeRightMs = -1000L;
+        private long _lastParryLeftMs = -1000L;
+        private long _lastParryRightMs = -1000L;
+        private long _lastDismemberMs = -1000L;
+        private long _lastUnstickLeftMs = -1000L;
+        private long _lastUnstickRightMs = -1000L;
+        private long _lastKickMs = -1000L;
+        private long _lastGrabLeftMs = -1000L;
+        private long _lastGrabRightMs = -1000L;
+        private readonly long[] _lastHolsterSlotMs = new long[4];
+        private long _lastHealMs = -1000L;
+        private long _lastFocusMs = -1000L;
+        private long _lastLandMs = -1000L;
+        private long _lastWaterSplashMs = -1000L;
+
+        // Continuous-loop timers
+        private long _lastBowDrawMs = -1000L;
+        private long _lastSpellChargeLeftMs = -1000L;
+        private long _lastSpellChargeRightMs = -1000L;
+        private long _lastSpellMergeChargeMs = -1000L;
+        private long _lastTkHoldLeftMs = -1000L;
+        private long _lastTkHoldRightMs = -1000L;
+        private long _lastImbueLeftMs = -1000L;
+        private long _lastImbueRightMs = -1000L;
+
+        // Heartbeat lub-dub state
+        private long _lastHeartbeatLubMs = -10000L;
+        private bool _heartbeatDubPending;
+        private float _heartbeatPendingHpRatio = 0.25f;
+
+        // Underwater drowning state
+        private bool _wasUnderwater;
+        private long _underwaterStartMs;
+        private long _lastDrowningPulseMs = -10000L;
+
+        public BasHapticSynthesizer(ILhTransport transport, LhModConfig config)
+        {
+            _transport = transport ?? throw new ArgumentNullException(nameof(transport));
+            _config = config ?? throw new ArgumentNullException(nameof(config));
+            ResetState();
+        }
+
+        public void ResetState()
+        {
+            for (int i = 0; i < _lastDamageByKindMs.Length; i++) _lastDamageByKindMs[i] = -10000L;
+            for (int i = 0; i < _lastHolsterSlotMs.Length; i++) _lastHolsterSlotMs[i] = -10000L;
+
+            _lastMeleeLeftMs = -10000L;
+            _lastMeleeRightMs = -10000L;
+            _lastParryLeftMs = -10000L;
+            _lastParryRightMs = -10000L;
+            _lastDismemberMs = -10000L;
+            _lastUnstickLeftMs = -10000L;
+            _lastUnstickRightMs = -10000L;
+            _lastKickMs = -10000L;
+            _lastGrabLeftMs = -10000L;
+            _lastGrabRightMs = -10000L;
+            _lastHealMs = -10000L;
+            _lastFocusMs = -10000L;
+            _lastLandMs = -10000L;
+            _lastWaterSplashMs = -10000L;
+
+            _lastBowDrawMs = -10000L;
+            _lastSpellChargeLeftMs = -10000L;
+            _lastSpellChargeRightMs = -10000L;
+            _lastSpellMergeChargeMs = -10000L;
+            _lastTkHoldLeftMs = -10000L;
+            _lastTkHoldRightMs = -10000L;
+            _lastImbueLeftMs = -10000L;
+            _lastImbueRightMs = -10000L;
+
+            _lastHeartbeatLubMs = -10000L;
+            _heartbeatDubPending = false;
+            _wasUnderwater = false;
+            _underwaterStartMs = 0L;
+            _lastDrowningPulseMs = -10000L;
+        }
+
+        // ====================================================================
+        // 1. ANATOMICAL 3D PLAYER DAMAGE & DEATH (CriticalImpact)
+        // ====================================================================
+
+        public bool EmitPlayerDamage(
+            in TcsHitPoint hit,
+            DamageKind kind,
+            float damageAmount,
+            float maxHealth,
+            bool deepThroughTorso,
+            bool isMassiveShockwave,
+            long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableDamage) return false;
+            if (damageAmount <= 0.01f) return false;
+
+            int kindIdx = (int)kind;
+            if (kindIdx < 0 || kindIdx >= _lastDamageByKindMs.Length) kindIdx = 0;
+            if (nowMs - _lastDamageByKindMs[kindIdx] < DamageCooldownMs)
+            {
+                return false;
+            }
+            _lastDamageByKindMs[kindIdx] = nowMs;
+
+            float safeMaxHp = maxHealth > 1f ? maxHealth : 100f;
+            float dmgNorm = Clamp(damageAmount / (safeMaxHp * 0.45f), 0.18f, 1.0f);
+
+            LH_Flags baseFlags;
+            float spread;
+            float energy;
+            float sharpness;
+            float baseFreq;
+            float freqGlide;
+            float decayMs;
+            LH_WaveShape wave;
+            uint hash;
+
+            switch (kind)
+            {
+                case DamageKind.Slash:
+                    baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+                    spread = Lerp(0.24f, 0.34f, dmgNorm);
+                    energy = Lerp(0.50f, 1.35f, dmgNorm);
+                    sharpness = Lerp(0.85f, 0.95f, dmgNorm);
+                    baseFreq = Lerp(125f, 168f, dmgNorm);
+                    freqGlide = -35f;
+                    decayMs = Lerp(65f, 120f, dmgNorm);
+                    wave = LH_WaveShape.Impulse;
+                    hash = EffectTags.PlayerDamage_Slash;
+                    break;
+
+                case DamageKind.Pierce:
+                    baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+                    spread = Lerp(0.14f, 0.22f, dmgNorm);
+                    energy = Lerp(0.55f, 1.45f, dmgNorm);
+                    sharpness = Lerp(0.88f, 0.98f, dmgNorm);
+                    baseFreq = Lerp(135f, 188f, dmgNorm);
+                    freqGlide = -45f;
+                    decayMs = Lerp(55f, 105f, dmgNorm);
+                    wave = LH_WaveShape.Impulse;
+                    hash = EffectTags.PlayerDamage_Pierce;
+                    break;
+
+                case DamageKind.Blunt:
+                    if (isMassiveShockwave || damageAmount >= 30f)
+                    {
+                        baseFlags = LH_Flags.BypassLimiter | LH_Flags.SuppressEms;
+                        spread = Lerp(0.65f, 0.80f, dmgNorm);
+                        energy = Lerp(0.95f, 1.75f, dmgNorm);
+                        sharpness = 0.65f;
+                        baseFreq = Lerp(42f, 58f, dmgNorm);
+                        freqGlide = -18f;
+                        decayMs = Lerp(150f, 260f, dmgNorm);
+                        wave = LH_WaveShape.Sine;
+                    }
+                    else
+                    {
+                        baseFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+                        spread = Lerp(0.45f, 0.68f, dmgNorm);
+                        energy = Lerp(0.55f, 1.35f, dmgNorm);
+                        sharpness = 0.72f;
+                        baseFreq = Lerp(48f, 75f, dmgNorm);
+                        freqGlide = -20f;
+                        decayMs = Lerp(95f, 170f, dmgNorm);
+                        wave = LH_WaveShape.Triangle;
+                    }
+                    hash = EffectTags.PlayerDamage_Blunt;
+                    break;
+
+                case DamageKind.Lightning:
+                    baseFlags = ResolveEms(LH_Flags.PreferEms);
+                    spread = Lerp(0.35f, 0.65f, dmgNorm);
+                    energy = Lerp(0.55f, 1.30f, dmgNorm);
+                    sharpness = 0.85f;
+                    baseFreq = Lerp(188f, 258f, dmgNorm);
+                    freqGlide = 35f;
+                    decayMs = Lerp(90f, 175f, dmgNorm);
+                    wave = LH_WaveShape.Square;
+                    hash = EffectTags.PlayerDamage_Lightning;
+                    break;
+
+                case DamageKind.Fire:
+                    baseFlags = LH_Flags.SuppressEms;
+                    spread = Lerp(0.50f, 0.85f, dmgNorm);
+                    energy = Lerp(0.38f, 1.05f, dmgNorm);
+                    sharpness = 0.32f;
+                    baseFreq = Lerp(58f, 92f, dmgNorm);
+                    freqGlide = 14f;
+                    decayMs = Lerp(140f, 240f, dmgNorm);
+                    wave = LH_WaveShape.Noise;
+                    hash = EffectTags.PlayerDamage_Fire;
+                    break;
+
+                case DamageKind.Gravity:
+                default:
+                    baseFlags = LH_Flags.SuppressEms;
+                    spread = Lerp(1.25f, 1.80f, dmgNorm);
+                    energy = Lerp(0.65f, 1.50f, dmgNorm);
+                    sharpness = 0.55f;
+                    baseFreq = Lerp(32f, 52f, dmgNorm);
+                    freqGlide = -14f;
+                    decayMs = Lerp(160f, 280f, dmgNorm);
+                    wave = LH_WaveShape.Sine;
+                    hash = EffectTags.PlayerDamage_Gravity;
+                    break;
+            }
+
+            if (hit.IsHeadshot || hit.ZoneHint == LH_ZoneHint.Head)
+            {
+                baseFlags |= LH_Flags.Headshot;
+            }
+
+            int count = 0;
+            _batch[count++] = LH_EventPacket.CreateParametric(
+                LH_BusID.CriticalImpact,
+                hit.ZoneHint,
+                baseFlags,
+                hit.X,
+                hit.Y,
+                hit.Z,
+                spread,
+                ScaleEnergy(energy),
+                sharpness,
+                baseFreq,
+                freqGlide,
+                decayMs,
+                wave,
+                hash);
+
+            // For headshots, include a subtle upper-chest collar cue on Torso (same hash for unified .lhfx override)
+            // so vest-only players without head hardware feel the strike clearly.
+            if (hit.ZoneHint == LH_ZoneHint.Head)
+            {
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    hit.X * 0.45f,
+                    0.78f,
+                    hit.Z * 0.85f,
+                    0.38f,
+                    ScaleEnergy(energy * 0.48f),
+                    0.70f,
+                    Clamp(baseFreq * 0.75f, 45f, 140f),
+                    -18f,
+                    Math.Max(65f, decayMs * 0.85f),
+                    LH_WaveShape.Triangle,
+                    hash);
+            }
+
+            // Deep through-torso piercing: emit weaker secondary parametric exit pulse on opposite cylinder side (-ux, y, -uz).
+            if (kind == DamageKind.Pierce && deepThroughTorso && hit.ZoneHint == LH_ZoneHint.Torso)
+            {
+                TcsHitPoint exit = TcsProjector.ProjectOppositeTorsoExit(in hit);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    exit.X,
+                    exit.Y,
+                    exit.Z,
+                    0.26f,
+                    ScaleEnergy(energy * 0.58f),
+                    0.78f,
+                    118f,
+                    -25f,
+                    85f,
+                    LH_WaveShape.Impulse,
+                    EffectTags.PlayerDamage_PierceExit);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        public bool EmitPlayerDeath()
+        {
+            if (!_config.Enabled || !_config.EnableDamage) return false;
+
+            _heartbeatDubPending = false;
+            _wasUnderwater = false;
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.CriticalImpact,
+                LH_ZoneHint.Torso,
+                LH_Flags.BypassLimiter | LH_Flags.SuppressEms,
+                0.0f,
+                0.0f,
+                0.0f,
+                1.40f,
+                ScaleEnergy(1.65f),
+                0.60f,
+                38.0f,
+                -22.0f,
+                520.0f,
+                LH_WaveShape.Sine,
+                EffectTags.PlayerDeath);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        // ====================================================================
+        // 2. MELEE COMBAT, PARRY, SHIELD BLOCK, PUNCH, KICK, DISMEMBER, UNSTICK
+        // ====================================================================
+
+        public bool EmitMeleeHit(HandMask hands, float impactSpeed, bool isMetalOrArmor, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (hands == HandMask.None) return false;
+            if (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed) || impactSpeed < MinMeleeImpactSpeed)
+            {
+                return false;
+            }
+
+            bool emitLeft = (hands == HandMask.Left || hands == HandMask.Both) && (nowMs - _lastMeleeLeftMs >= MeleeCooldownMs);
+            bool emitRight = (hands == HandMask.Right || hands == HandMask.Both) && (nowMs - _lastMeleeRightMs >= MeleeCooldownMs);
+            if (!emitLeft && !emitRight) return false;
+
+            if (emitLeft) _lastMeleeLeftMs = nowMs;
+            if (emitRight) _lastMeleeRightMs = nowMs;
+
+            float speedNorm = Clamp((impactSpeed - MinMeleeImpactSpeed) / 9.0f, 0.12f, 1.0f);
+            bool twoHanded = hands == HandMask.Both && emitLeft && emitRight;
+
+            LH_Flags armFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+            float baseFreq = isMetalOrArmor ? Lerp(162f, 218f, speedNorm) : Lerp(88f, 138f, speedNorm);
+            float glide = isMetalOrArmor ? -40f : -28f;
+            float decay = isMetalOrArmor ? Lerp(45f, 88f, speedNorm) : Lerp(52f, 105f, speedNorm);
+            float sharpness = isMetalOrArmor ? 0.92f : 0.80f;
+            float energy = Lerp(0.32f, 1.15f, speedNorm) * (twoHanded ? 0.90f : 1.0f);
+            LH_WaveShape wave = isMetalOrArmor ? LH_WaveShape.Impulse : LH_WaveShape.Triangle;
+
+            int count = 0;
+            if (emitLeft)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: true);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    armFlags,
+                    arm.X, arm.Y, arm.Z,
+                    0.26f,
+                    ScaleEnergy(energy),
+                    sharpness,
+                    baseFreq,
+                    glide,
+                    decay,
+                    wave,
+                    isMetalOrArmor ? EffectTags.MeleeHitMetal_Left : EffectTags.MeleeHit_Left);
+            }
+
+            if (emitRight)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: false);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    armFlags,
+                    arm.X, arm.Y, arm.Z,
+                    0.26f,
+                    ScaleEnergy(energy),
+                    sharpness,
+                    baseFreq,
+                    glide,
+                    decay,
+                    wave,
+                    isMetalOrArmor ? EffectTags.MeleeHitMetal_Right : EffectTags.MeleeHit_Right);
+            }
+
+            // Two-handed strike: add a subtle shoulder/collarbone kinetic transfer on Torso (SuppressEms)
+            if (twoHanded)
+            {
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    0.0f, 0.58f, 0.88f,
+                    0.42f,
+                    ScaleEnergy(energy * 0.42f),
+                    0.65f,
+                    isMetalOrArmor ? 115f : 68f,
+                    -18f,
+                    Math.Max(60f, decay * 0.95f),
+                    LH_WaveShape.Triangle,
+                    isMetalOrArmor ? EffectTags.MeleeHitMetal_TwoHanded : EffectTags.MeleeHit_TwoHanded);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        public bool EmitPunchHit(bool isLeft, float impactSpeed, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed) || impactSpeed < MinPunchImpactSpeed)
+            {
+                return false;
+            }
+
+            ref long lastMs = ref (isLeft ? ref _lastMeleeLeftMs : ref _lastMeleeRightMs);
+            if (nowMs - lastMs < MeleeCooldownMs) return false;
+            lastMs = nowMs;
+
+            float norm = Clamp((impactSpeed - MinPunchImpactSpeed) / 7.5f, 0.18f, 1.0f);
+            TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
+            TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
+            uint hash = isLeft ? EffectTags.PunchHit_Left : EffectTags.PunchHit_Right;
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                hand.ZoneHint,
+                ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms),
+                hand.X, hand.Y, hand.Z,
+                0.24f,
+                ScaleEnergy(Lerp(0.42f, 1.20f, norm)),
+                0.86f,
+                Lerp(72f, 118f, norm),
+                -26f,
+                Lerp(55f, 105f, norm),
+                LH_WaveShape.Impulse,
+                hash);
+
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                arm.ZoneHint,
+                LH_Flags.SuppressEms,
+                arm.X, arm.Y, arm.Z,
+                0.30f,
+                ScaleEnergy(Lerp(0.28f, 0.72f, norm)),
+                0.68f,
+                Lerp(58f, 88f, norm),
+                -18f,
+                Lerp(65f, 110f, norm),
+                LH_WaveShape.Triangle,
+                hash);
+
+            return _transport.SendBatch(_batch, 2);
+        }
+
+        public bool EmitKickHit(float impactSpeed, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed) || impactSpeed < MinKickImpactSpeed)
+            {
+                return false;
+            }
+            if (nowMs - _lastKickMs < KickCooldownMs) return false;
+            _lastKickMs = nowMs;
+
+            float norm = Clamp((impactSpeed - MinKickImpactSpeed) / 7.5f, 0.25f, 1.0f);
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                LH_ZoneHint.Feet,
+                LH_Flags.SuppressEms,
+                0.0f, TcsProjector.FeetY, 0.60f,
+                0.45f,
+                ScaleEnergy(Lerp(0.50f, 1.25f, norm)),
+                0.76f,
+                Lerp(55f, 82f, norm),
+                -22f,
+                Lerp(75f, 130f, norm),
+                LH_WaveShape.Triangle,
+                EffectTags.KickHit);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitMeleeDismember(HandMask hands, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (hands == HandMask.None) return false;
+            if (nowMs - _lastDismemberMs < DismemberCooldownMs) return false;
+            _lastDismemberMs = nowMs;
+
+            int count = 0;
+            LH_Flags flags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+
+            if (hands == HandMask.Left || hands == HandMask.Both)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: true);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    flags,
+                    arm.X, arm.Y, arm.Z,
+                    0.28f,
+                    ScaleEnergy(0.95f),
+                    0.94f,
+                    155.0f,
+                    -55.0f,
+                    72.0f,
+                    LH_WaveShape.Impulse,
+                    EffectTags.MeleeDismember_Left);
+            }
+
+            if (hands == HandMask.Right || hands == HandMask.Both)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: false);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    flags,
+                    arm.X, arm.Y, arm.Z,
+                    0.28f,
+                    ScaleEnergy(0.95f),
+                    0.94f,
+                    155.0f,
+                    -55.0f,
+                    72.0f,
+                    LH_WaveShape.Impulse,
+                    EffectTags.MeleeDismember_Right);
+            }
+
+            return count > 0 && _transport.SendBatch(_batch, count);
+        }
+
+        public bool EmitWeaponUnstick(HandMask hands, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (hands == HandMask.None) return false;
+
+            bool emitLeft = (hands == HandMask.Left || hands == HandMask.Both) && (nowMs - _lastUnstickLeftMs >= UnstickCooldownMs);
+            bool emitRight = (hands == HandMask.Right || hands == HandMask.Both) && (nowMs - _lastUnstickRightMs >= UnstickCooldownMs);
+            if (!emitLeft && !emitRight) return false;
+
+            if (emitLeft) _lastUnstickLeftMs = nowMs;
+            if (emitRight) _lastUnstickRightMs = nowMs;
+
+            int count = 0;
+            if (emitLeft)
+            {
+                TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft: true);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    hand.ZoneHint,
+                    LH_Flags.SuppressEms,
+                    hand.X, hand.Y, hand.Z,
+                    0.22f,
+                    ScaleEnergy(0.36f),
+                    0.70f,
+                    95.0f,
+                    25.0f,
+                    58.0f,
+                    LH_WaveShape.Triangle,
+                    EffectTags.WeaponUnstick_Left);
+            }
+
+            if (emitRight)
+            {
+                TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft: false);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    hand.ZoneHint,
+                    LH_Flags.SuppressEms,
+                    hand.X, hand.Y, hand.Z,
+                    0.22f,
+                    ScaleEnergy(0.36f),
+                    0.70f,
+                    95.0f,
+                    25.0f,
+                    58.0f,
+                    LH_WaveShape.Triangle,
+                    EffectTags.WeaponUnstick_Right);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        public bool EmitParryOrShieldBlock(HandMask hands, bool isShield, float impactSpeed, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMelee) return false;
+            if (hands == HandMask.None) return false;
+
+            bool emitLeft = (hands == HandMask.Left || hands == HandMask.Both) && (nowMs - _lastParryLeftMs >= ParryCooldownMs);
+            bool emitRight = (hands == HandMask.Right || hands == HandMask.Both) && (nowMs - _lastParryRightMs >= ParryCooldownMs);
+            if (!emitLeft && !emitRight) return false;
+
+            if (emitLeft) _lastParryLeftMs = nowMs;
+            if (emitRight) _lastParryRightMs = nowMs;
+
+            float safeSpeed = (float.IsNaN(impactSpeed) || float.IsInfinity(impactSpeed)) ? 4.0f : impactSpeed;
+            float norm = Clamp((safeSpeed - 1.0f) / 8.0f, 0.25f, 1.0f);
+
+            LH_Flags armFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+            float baseFreq = isShield ? Lerp(65f, 98f, norm) : Lerp(172f, 225f, norm);
+            float glide = isShield ? -24f : -50f;
+            float decay = isShield ? Lerp(85f, 150f, norm) : Lerp(55f, 105f, norm);
+            float energy = isShield ? Lerp(0.55f, 1.30f, norm) : Lerp(0.45f, 1.15f, norm);
+            float sharpness = isShield ? 0.78f : 0.94f;
+            LH_WaveShape wave = isShield ? LH_WaveShape.Triangle : LH_WaveShape.Impulse;
+
+            int count = 0;
+            if (emitLeft)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: true);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    armFlags,
+                    arm.X, arm.Y, arm.Z,
+                    isShield ? 0.36f : 0.26f,
+                    ScaleEnergy(energy),
+                    sharpness,
+                    baseFreq,
+                    glide,
+                    decay,
+                    wave,
+                    isShield ? EffectTags.ShieldBlock_Left : EffectTags.MeleeParry_Left);
+            }
+
+            if (emitRight)
+            {
+                TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft: false);
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    arm.ZoneHint,
+                    armFlags,
+                    arm.X, arm.Y, arm.Z,
+                    isShield ? 0.36f : 0.26f,
+                    ScaleEnergy(energy),
+                    sharpness,
+                    baseFreq,
+                    glide,
+                    decay,
+                    wave,
+                    isShield ? EffectTags.ShieldBlock_Right : EffectTags.MeleeParry_Right);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        // ====================================================================
+        // 3. ARCHERY (BowDraw & BowRelease)
+        // ====================================================================
+
+        public bool TickBowDraw(float pullRatio, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableBow) return false;
+            if (float.IsNaN(pullRatio) || float.IsInfinity(pullRatio) || pullRatio < 0.08f) return false;
+            if (nowMs - _lastBowDrawMs < BowDrawPulseIntervalMs) return false;
+            _lastBowDrawMs = nowMs;
+
+            float t = Clamp(pullRatio, 0.08f, 1.0f);
+            float energy = Lerp(0.10f, 0.38f, t);
+            float freq = Lerp(55f, 115f, t);
+
+            TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
+            TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                leftArm.ZoneHint,
+                LH_Flags.SuppressEms,
+                leftArm.X, leftArm.Y, leftArm.Z,
+                0.24f,
+                ScaleEnergy(energy),
+                0.35f,
+                freq,
+                8f,
+                65f,
+                LH_WaveShape.Triangle,
+                EffectTags.BowDraw);
+
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                rightArm.ZoneHint,
+                LH_Flags.SuppressEms,
+                rightArm.X, rightArm.Y, rightArm.Z,
+                0.24f,
+                ScaleEnergy(energy),
+                0.35f,
+                freq,
+                8f,
+                65f,
+                LH_WaveShape.Triangle,
+                EffectTags.BowDraw);
+
+            return _transport.SendBatch(_batch, 2);
+        }
+
+        public bool EmitBowRelease(bool bowHandIsLeft, float pullRatio)
+        {
+            if (!_config.Enabled || !_config.EnableBow) return false;
+            float t = (float.IsNaN(pullRatio) || float.IsInfinity(pullRatio)) ? 0.7f : Clamp(pullRatio, 0.20f, 1.0f);
+
+            LH_Flags flags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+            TcsHitPoint bowArm = TcsProjector.GetArmAnchor(bowHandIsLeft);
+            TcsHitPoint stringHand = TcsProjector.GetHandAnchor(!bowHandIsLeft);
+
+            // Bow hand gets primary elastic snap
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                bowArm.ZoneHint,
+                flags,
+                bowArm.X, bowArm.Y, bowArm.Z,
+                0.26f,
+                ScaleEnergy(Lerp(0.45f, 0.98f, t)),
+                0.90f,
+                148.0f,
+                -42.0f,
+                82.0f,
+                LH_WaveShape.Impulse,
+                EffectTags.BowRelease);
+
+            // String hand gets shorter release twitch
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                stringHand.ZoneHint,
+                flags,
+                stringHand.X, stringHand.Y, stringHand.Z,
+                0.20f,
+                ScaleEnergy(Lerp(0.30f, 0.62f, t)),
+                0.88f,
+                172.0f,
+                -35.0f,
+                48.0f,
+                LH_WaveShape.Impulse,
+                EffectTags.BowRelease);
+
+            return _transport.SendBatch(_batch, 2);
+        }
+
+        // ====================================================================
+        // 4. MAGIC SYSTEM (Charge, Cast, Merge, Telekinesis, Imbue)
+        // ====================================================================
+
+        public static SpellElement ClassifySpellElement(string spellId)
+        {
+            if (string.IsNullOrEmpty(spellId)) return SpellElement.Generic;
+
+            if (spellId.IndexOf("Fire", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Flame", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Burn", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Meteor", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return SpellElement.Fire;
+            }
+
+            if (spellId.IndexOf("Lightning", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Shock", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Electro", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Thunder", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return SpellElement.Lightning;
+            }
+
+            if (spellId.IndexOf("Gravity", StringComparison.OrdinalIgnoreCase) >= 0
+                || spellId.IndexOf("Grav", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return SpellElement.Gravity;
+            }
+
+            return SpellElement.Generic;
+        }
+
+        public bool TickSpellCharge(bool isLeft, SpellElement element, float chargeRatio, bool isSpraying, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+
+            long interval = (isSpraying && element == SpellElement.Lightning)
+                ? SpellSprayLightningIntervalMs
+                : SpellChargeIntervalMs;
+
+            ref long lastMs = ref (isLeft ? ref _lastSpellChargeLeftMs : ref _lastSpellChargeRightMs);
+            if (nowMs - lastMs < interval) return false;
+            lastMs = nowMs;
+
+            float t = (float.IsNaN(chargeRatio) || float.IsInfinity(chargeRatio)) ? 0.5f : Clamp(chargeRatio, 0.05f, 1.0f);
+            TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
+            TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
+
+            LH_Flags flags;
+            float freq;
+            float glide;
+            float decay;
+            float energy;
+            LH_WaveShape wave;
+            uint hash;
+
+            switch (element)
+            {
+                case SpellElement.Fire:
+                    flags = LH_Flags.SuppressEms;
+                    freq = Lerp(62f, 108f, t);
+                    glide = 16f;
+                    decay = 95f;
+                    energy = Lerp(0.18f, 0.56f, t);
+                    wave = LH_WaveShape.Noise;
+                    hash = isLeft ? EffectTags.SpellCharge_Fire_Left : EffectTags.SpellCharge_Fire_Right;
+                    break;
+
+                case SpellElement.Lightning:
+                    flags = ResolveEms(LH_Flags.PreferEms);
+                    freq = Lerp(178f, 252f, t);
+                    glide = 28f;
+                    decay = isSpraying ? 65f : 78f;
+                    energy = Lerp(0.24f, isSpraying ? 0.72f : 0.58f, t);
+                    wave = LH_WaveShape.Square;
+                    hash = isLeft ? EffectTags.SpellCharge_Lightning_Left : EffectTags.SpellCharge_Lightning_Right;
+                    break;
+
+                case SpellElement.Gravity:
+                    flags = LH_Flags.SuppressEms;
+                    freq = Lerp(30f, 54f, t);
+                    glide = -8f;
+                    decay = 115f;
+                    energy = Lerp(0.22f, 0.64f, t);
+                    wave = LH_WaveShape.Sine;
+                    hash = isLeft ? EffectTags.SpellCharge_Gravity_Left : EffectTags.SpellCharge_Gravity_Right;
+                    break;
+
+                case SpellElement.Generic:
+                default:
+                    flags = LH_Flags.SuppressEms;
+                    freq = Lerp(75f, 130f, t);
+                    glide = 12f;
+                    decay = 90f;
+                    energy = Lerp(0.18f, 0.50f, t);
+                    wave = LH_WaveShape.Triangle;
+                    hash = isLeft ? EffectTags.SpellCharge_Generic_Left : EffectTags.SpellCharge_Generic_Right;
+                    break;
+            }
+
+            // Use Hand zone during early charge, Arm zone once spraying or heavily charged
+            TcsHitPoint target = (isSpraying || t > 0.65f) ? arm : hand;
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                target.ZoneHint,
+                flags,
+                target.X, target.Y, target.Z,
+                0.28f,
+                ScaleEnergy(energy),
+                element == SpellElement.Lightning ? 0.80f : 0.38f,
+                freq,
+                glide,
+                decay,
+                wave,
+                hash);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitSpellCast(bool isLeft, SpellElement element, float chargeRatio)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+            float t = (float.IsNaN(chargeRatio) || float.IsInfinity(chargeRatio)) ? 0.8f : Clamp(chargeRatio, 0.25f, 1.0f);
+
+            TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
+            LH_Flags flags;
+            float freq;
+            float glide;
+            float decay;
+            float energy;
+            LH_WaveShape wave;
+            uint hash;
+            bool addShoulderAccent = false;
+
+            switch (element)
+            {
+                case SpellElement.Fire:
+                    flags = LH_Flags.ActiveBraking | LH_Flags.SuppressEms;
+                    freq = Lerp(75f, 118f, t);
+                    glide = -24f;
+                    decay = 125f;
+                    energy = Lerp(0.55f, 1.08f, t);
+                    wave = LH_WaveShape.Noise;
+                    hash = isLeft ? EffectTags.SpellCast_Fire_Left : EffectTags.SpellCast_Fire_Right;
+                    addShoulderAccent = t >= 0.70f;
+                    break;
+
+                case SpellElement.Lightning:
+                    flags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+                    freq = Lerp(195f, 260f, t);
+                    glide = 40f;
+                    decay = 110f;
+                    energy = Lerp(0.60f, 1.15f, t);
+                    wave = LH_WaveShape.Square;
+                    hash = isLeft ? EffectTags.SpellCast_Lightning_Left : EffectTags.SpellCast_Lightning_Right;
+                    break;
+
+                case SpellElement.Gravity:
+                    flags = LH_Flags.ActiveBraking | LH_Flags.SuppressEms;
+                    freq = Lerp(32f, 52f, t);
+                    glide = -14f;
+                    decay = 165f;
+                    energy = Lerp(0.68f, 1.30f, t);
+                    wave = LH_WaveShape.Sine;
+                    hash = isLeft ? EffectTags.SpellCast_Gravity_Left : EffectTags.SpellCast_Gravity_Right;
+                    addShoulderAccent = true;
+                    break;
+
+                case SpellElement.Generic:
+                default:
+                    flags = LH_Flags.ActiveBraking | LH_Flags.SuppressEms;
+                    freq = Lerp(85f, 135f, t);
+                    glide = -20f;
+                    decay = 115f;
+                    energy = Lerp(0.48f, 0.95f, t);
+                    wave = LH_WaveShape.Triangle;
+                    hash = isLeft ? EffectTags.SpellCast_Generic_Left : EffectTags.SpellCast_Generic_Right;
+                    break;
+            }
+
+            int count = 0;
+            _batch[count++] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                arm.ZoneHint,
+                flags,
+                arm.X, arm.Y, arm.Z,
+                0.32f,
+                ScaleEnergy(energy),
+                0.82f,
+                freq,
+                glide,
+                decay,
+                wave,
+                hash);
+
+            if (addShoulderAccent)
+            {
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.WeaponRecoil,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    isLeft ? -0.55f : 0.55f,
+                    0.55f,
+                    0.85f,
+                    element == SpellElement.Gravity ? 0.65f : 0.42f,
+                    ScaleEnergy(energy * 0.55f),
+                    0.62f,
+                    element == SpellElement.Gravity ? 38f : 72f,
+                    -14f,
+                    120f,
+                    LH_WaveShape.Sine,
+                    hash);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        public bool TickSpellMergeCharge(SpellElement element, float chargeRatio, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+            if (nowMs - _lastSpellMergeChargeMs < SpellMergeChargeIntervalMs) return false;
+            _lastSpellMergeChargeMs = nowMs;
+
+            float t = (float.IsNaN(chargeRatio) || float.IsInfinity(chargeRatio)) ? 0.5f : Clamp(chargeRatio, 0.05f, 1.0f);
+            bool isLightning = element == SpellElement.Lightning;
+            LH_Flags armFlags = isLightning ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms;
+            float freq = isLightning ? Lerp(185f, 255f, t) : (element == SpellElement.Gravity ? Lerp(30f, 52f, t) : Lerp(65f, 115f, t));
+            LH_WaveShape wave = isLightning ? LH_WaveShape.Square : (element == SpellElement.Fire ? LH_WaveShape.Noise : LH_WaveShape.Sine);
+
+            TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
+            TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
+
+            float armEnergy = Lerp(0.24f, 0.80f, t);
+            float chestEnergy = Lerp(0.18f, 0.72f, t);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment, leftArm.ZoneHint, armFlags,
+                leftArm.X, leftArm.Y, leftArm.Z, 0.30f,
+                ScaleEnergy(armEnergy), 0.55f, freq, 18f, 105f, wave, EffectTags.SpellMerge_Charge);
+
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment, rightArm.ZoneHint, armFlags,
+                rightArm.X, rightArm.Y, rightArm.Z, 0.30f,
+                ScaleEnergy(armEnergy), 0.55f, freq, 18f, 105f, wave, EffectTags.SpellMerge_Charge);
+
+            _batch[2] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                0.0f, 0.25f, 0.95f, Lerp(0.35f, 0.78f, t),
+                ScaleEnergy(chestEnergy), 0.45f, Clamp(freq * 0.6f, 32f, 130f), 12f, 120f, LH_WaveShape.Sine, EffectTags.SpellMerge_Charge);
+
+            return _transport.SendBatch(_batch, 3);
+        }
+
+        public bool EmitSpellMergeCast(SpellElement element)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+
+            bool isLightning = element == SpellElement.Lightning;
+            LH_Flags armFlags = isLightning
+                ? ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms)
+                : (LH_Flags.ActiveBraking | LH_Flags.SuppressEms);
+            float armFreq = isLightning ? 225f : (element == SpellElement.Gravity ? 42f : 88f);
+            LH_WaveShape wave = isLightning ? LH_WaveShape.Square : (element == SpellElement.Fire ? LH_WaveShape.Noise : LH_WaveShape.Sine);
+
+            TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
+            TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil, leftArm.ZoneHint, armFlags,
+                leftArm.X, leftArm.Y, leftArm.Z, 0.35f,
+                ScaleEnergy(1.25f), 0.88f, armFreq, -30f, 180f, wave, EffectTags.SpellMerge_Cast);
+
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil, rightArm.ZoneHint, armFlags,
+                rightArm.X, rightArm.Y, rightArm.Z, 0.35f,
+                ScaleEnergy(1.25f), 0.88f, armFreq, -30f, 180f, wave, EffectTags.SpellMerge_Cast);
+
+            _batch[2] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil, LH_ZoneHint.Torso, LH_Flags.BypassLimiter | LH_Flags.SuppressEms,
+                0.0f, 0.15f, 0.95f, 1.35f,
+                ScaleEnergy(1.45f), 0.75f, 44f, -18f, 260f, LH_WaveShape.Sine, EffectTags.SpellMerge_Cast);
+
+            return _transport.SendBatch(_batch, 3);
+        }
+
+        public bool TickTelekinesisHold(bool isLeft, float massKg, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+            ref long lastMs = ref (isLeft ? ref _lastTkHoldLeftMs : ref _lastTkHoldRightMs);
+            if (nowMs - lastMs < TelekinesisHoldIntervalMs) return false;
+            lastMs = nowMs;
+
+            float safeMass = (float.IsNaN(massKg) || float.IsInfinity(massKg)) ? 2.0f : Clamp(massKg, 0.5f, 40.0f);
+            float massNorm = Clamp((safeMass - 0.5f) / 25.0f, 0.0f, 1.0f);
+            TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                hand.ZoneHint,
+                LH_Flags.SuppressEms,
+                hand.X, hand.Y, hand.Z,
+                0.24f,
+                ScaleEnergy(Lerp(0.09f, 0.32f, massNorm)),
+                0.22f,
+                Lerp(72f, 42f, massNorm),
+                0f,
+                110f,
+                LH_WaveShape.Sine,
+                isLeft ? EffectTags.Telekinesis_Hold_Left : EffectTags.Telekinesis_Hold_Right);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitTelekinesisImpulse(bool isLeft, bool isPush)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+            TcsHitPoint arm = TcsProjector.GetArmAnchor(isLeft);
+
+            uint hash = isPush
+                ? (isLeft ? EffectTags.Telekinesis_Push_Left : EffectTags.Telekinesis_Push_Right)
+                : (isLeft ? EffectTags.Telekinesis_Pull_Left : EffectTags.Telekinesis_Pull_Right);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.WeaponRecoil,
+                arm.ZoneHint,
+                LH_Flags.ActiveBraking | LH_Flags.SuppressEms,
+                arm.X, arm.Y, arm.Z,
+                0.30f,
+                ScaleEnergy(isPush ? 0.72f : 0.58f),
+                0.78f,
+                isPush ? 62f : 84f,
+                isPush ? -22f : 26f,
+                isPush ? 110f : 90f,
+                LH_WaveShape.Triangle,
+                hash);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool TickWeaponImbue(bool isLeft, SpellElement element, float energyRatio, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableMagic) return false;
+            ref long lastMs = ref (isLeft ? ref _lastImbueLeftMs : ref _lastImbueRightMs);
+            if (nowMs - lastMs < WeaponImbueIntervalMs) return false;
+            lastMs = nowMs;
+
+            float t = (float.IsNaN(energyRatio) || float.IsInfinity(energyRatio)) ? 0.5f : Clamp(energyRatio, 0.05f, 1.0f);
+            TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
+            bool isLightning = element == SpellElement.Lightning;
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                hand.ZoneHint,
+                isLightning ? ResolveEms(LH_Flags.PreferEms) : LH_Flags.SuppressEms,
+                hand.X, hand.Y, hand.Z,
+                0.22f,
+                ScaleEnergy(Lerp(0.14f, 0.36f, t)),
+                isLightning ? 0.72f : 0.35f,
+                isLightning ? 195f : (element == SpellElement.Gravity ? 46f : 92f),
+                12f,
+                85f,
+                isLightning ? LH_WaveShape.Square : LH_WaveShape.Sine,
+                isLeft ? EffectTags.WeaponImbue_Left : EffectTags.WeaponImbue_Right);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        // ====================================================================
+        // 5. HOLSTERS, GRAB & HEALING
+        // ====================================================================
+
+        public bool EmitHolster(HolsterSlotKind slot, bool isSnapping, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableHolsters) return false;
+
+            int idx = (int)slot;
+            if (idx < 0 || idx >= _lastHolsterSlotMs.Length) idx = 0;
+            if (nowMs - _lastHolsterSlotMs[idx] < HolsterCooldownMs) return false;
+            _lastHolsterSlotMs[idx] = nowMs;
+
+            TcsHitPoint anchor = TcsProjector.GetHolsterAnchor(slot);
+            uint hash;
+            switch (slot)
+            {
+                case HolsterSlotKind.BackLeft: hash = EffectTags.Holster_BackLeft; break;
+                case HolsterSlotKind.BackRight: hash = EffectTags.Holster_BackRight; break;
+                case HolsterSlotKind.HipsLeft: hash = EffectTags.Holster_HipsLeft; break;
+                case HolsterSlotKind.HipsRight:
+                default: hash = EffectTags.Holster_HipsRight; break;
+            }
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                anchor.X, anchor.Y, anchor.Z,
+                0.22f,
+                ScaleEnergy(isSnapping ? 0.34f : 0.28f),
+                0.76f,
+                isSnapping ? 128f : 155f,
+                isSnapping ? -24f : 22f,
+                46f,
+                LH_WaveShape.Triangle,
+                hash);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitGrab(bool isLeft, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableHolsters) return false;
+            ref long lastMs = ref (isLeft ? ref _lastGrabLeftMs : ref _lastGrabRightMs);
+            if (nowMs - lastMs < GrabCooldownMs) return false;
+            lastMs = nowMs;
+
+            TcsHitPoint hand = TcsProjector.GetHandAnchor(isLeft);
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                hand.ZoneHint,
+                LH_Flags.SuppressEms,
+                hand.X, hand.Y, hand.Z,
+                0.18f,
+                ScaleEnergy(0.20f),
+                0.72f,
+                142f,
+                -18f,
+                34f,
+                LH_WaveShape.Triangle,
+                isLeft ? EffectTags.Grab_Left : EffectTags.Grab_Right);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitHeal(float healAmount, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv) return false;
+            if (healAmount <= 0.1f) return false;
+            if (nowMs - _lastHealMs < HealCooldownMs) return false;
+            _lastHealMs = nowMs;
+
+            float norm = Clamp(healAmount / 35f, 0.25f, 1.0f);
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.PlayerVitals,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                0.0f, 0.20f, 0.92f,
+                0.85f,
+                ScaleEnergy(Lerp(0.28f, 0.62f, norm)),
+                0.20f,
+                68f,
+                32f,
+                280f,
+                LH_WaveShape.Sine,
+                EffectTags.HealPotion);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        // ====================================================================
+        // 6. VITALS & ENVIRONMENT (Heartbeat, Focus, Landing, Water/Drowning)
+        // ====================================================================
+
+        public bool TickHeartbeat(float currentHealth, float maxHealth, bool isDead, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv || isDead || maxHealth <= 0.01f)
+            {
+                _heartbeatDubPending = false;
+                return false;
+            }
+
+            float hpRatio = currentHealth / maxHealth;
+            if (float.IsNaN(hpRatio) || hpRatio <= 0f || hpRatio >= 0.30f)
+            {
+                _heartbeatDubPending = false;
+                return false;
+            }
+
+            TcsHitPoint heart = TcsProjector.GetHeartAnchor();
+            float urgency = Clamp((0.30f - hpRatio) / 0.30f, 0.0f, 1.0f); // 0 at 30% HP -> 1 near 0% HP
+
+            // Emit pending "dub" 175 ms after "lub"
+            if (_heartbeatDubPending && (nowMs - _lastHeartbeatLubMs >= HeartbeatDubDelayMs))
+            {
+                _heartbeatDubPending = false;
+                float dubUrgency = Clamp((0.30f - _heartbeatPendingHpRatio) / 0.30f, 0.0f, 1.0f);
+                _batch[0] = LH_EventPacket.CreateParametric(
+                    LH_BusID.PlayerVitals,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    heart.X, heart.Y, heart.Z,
+                    0.24f,
+                    ScaleEnergy(Lerp(0.18f, 0.44f, dubUrgency)),
+                    0.42f,
+                    68.0f,
+                    -10.0f,
+                    75.0f,
+                    LH_WaveShape.Sine,
+                    EffectTags.Heartbeat);
+                return _transport.SendBatch(_batch, 1);
+            }
+
+            // Dynamic BPM: 72 BPM (833 ms) at 30% HP -> 132 BPM (455 ms) near 0% HP
+            float bpm = Lerp(72f, 132f, urgency);
+            long periodMs = (long)(60000.0f / bpm);
+            if (nowMs - _lastHeartbeatLubMs >= periodMs)
+            {
+                _lastHeartbeatLubMs = nowMs;
+                _heartbeatDubPending = true;
+                _heartbeatPendingHpRatio = hpRatio;
+
+                _batch[0] = LH_EventPacket.CreateParametric(
+                    LH_BusID.PlayerVitals,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    heart.X, heart.Y, heart.Z,
+                    0.26f,
+                    ScaleEnergy(Lerp(0.24f, 0.58f, urgency)),
+                    0.50f,
+                    52.0f,
+                    -12.0f,
+                    95.0f,
+                    LH_WaveShape.Sine,
+                    EffectTags.Heartbeat);
+                return _transport.SendBatch(_batch, 1);
+            }
+
+            return false;
+        }
+
+        public bool EmitFocusTransition(bool enteringSlowMo, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv) return false;
+            if (nowMs - _lastFocusMs < FocusCooldownMs) return false;
+            _lastFocusMs = nowMs;
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                0.0f, 0.10f, 0.0f,
+                1.20f,
+                ScaleEnergy(enteringSlowMo ? 0.52f : 0.40f),
+                0.28f,
+                enteringSlowMo ? 62f : 38f,
+                enteringSlowMo ? -26f : 28f,
+                enteringSlowMo ? 175f : 135f,
+                LH_WaveShape.Sine,
+                enteringSlowMo ? EffectTags.FocusEnter : EffectTags.FocusExit);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool EmitLandImpact(float verticalSpeedAbs, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv) return false;
+            if (float.IsNaN(verticalSpeedAbs) || float.IsInfinity(verticalSpeedAbs) || verticalSpeedAbs < MinLandingSpeed)
+            {
+                return false;
+            }
+            if (nowMs - _lastLandMs < LandCooldownMs) return false;
+            _lastLandMs = nowMs;
+
+            float norm = Clamp((verticalSpeedAbs - MinLandingSpeed) / 9.5f, 0.15f, 1.0f);
+            int count = 0;
+
+            _batch[count++] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                LH_ZoneHint.Feet,
+                LH_Flags.SuppressEms,
+                0.0f, TcsProjector.FeetY, 0.0f,
+                0.55f,
+                ScaleEnergy(Lerp(0.32f, 1.20f, norm)),
+                0.72f,
+                Lerp(58f, 36f, norm),
+                -14f,
+                Lerp(75f, 175f, norm),
+                LH_WaveShape.Triangle,
+                EffectTags.LandImpact);
+
+            if (verticalSpeedAbs >= HeavyLandingSpeed)
+            {
+                _batch[count++] = LH_EventPacket.CreateParametric(
+                    LH_BusID.Environment,
+                    LH_ZoneHint.Torso,
+                    LH_Flags.SuppressEms,
+                    0.0f, -0.58f, 0.0f,
+                    0.85f,
+                    ScaleEnergy(Lerp(0.38f, 0.95f, norm)),
+                    0.62f,
+                    44f,
+                    -14f,
+                    155f,
+                    LH_WaveShape.Sine,
+                    EffectTags.LandImpact);
+            }
+
+            return _transport.SendBatch(_batch, count);
+        }
+
+        public bool EmitWaterSplash(float entrySpeed, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv) return false;
+            if (nowMs - _lastWaterSplashMs < WaterSplashCooldownMs) return false;
+            _lastWaterSplashMs = nowMs;
+
+            float safeSpeed = (float.IsNaN(entrySpeed) || float.IsInfinity(entrySpeed)) ? 3.0f : entrySpeed;
+            float norm = Clamp(safeSpeed / 8.0f, 0.25f, 1.0f);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.Environment,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                0.0f, 0.0f, 0.0f,
+                1.30f,
+                ScaleEnergy(Lerp(0.30f, 0.78f, norm)),
+                0.30f,
+                72f,
+                -20f,
+                195f,
+                LH_WaveShape.Noise,
+                EffectTags.WaterSplash);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        public bool TickUnderwater(bool eyesUnderwater, bool isDead, long nowMs)
+        {
+            if (!_config.Enabled || !_config.EnableVitalsAndEnv || isDead || !eyesUnderwater)
+            {
+                _wasUnderwater = false;
+                return false;
+            }
+
+            if (!_wasUnderwater)
+            {
+                _wasUnderwater = true;
+                _underwaterStartMs = nowMs;
+                _lastDrowningPulseMs = nowMs;
+                return false;
+            }
+
+            long submergedMs = nowMs - _underwaterStartMs;
+            float distress = Clamp((submergedMs - 4000f) / 14000f, 0.0f, 1.0f);
+            long intervalMs = (long)Lerp(1800f, 950f, distress);
+
+            if (nowMs - _lastDrowningPulseMs < intervalMs) return false;
+            _lastDrowningPulseMs = nowMs;
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.PlayerVitals,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                0.0f, 0.35f, 0.88f,
+                0.75f,
+                ScaleEnergy(Lerp(0.18f, 0.58f, distress)),
+                0.24f,
+                Lerp(48f, 34f, distress),
+                -8f,
+                220f,
+                LH_WaveShape.Sine,
+                EffectTags.DrowningPulse);
+
+            return _transport.SendBatch(_batch, 1);
+        }
+
+        // ====================================================================
+        // 7. DIAGNOSTIC TEST PULSE (Mod Options button)
+        // ====================================================================
+
+        public bool EmitTestPulse()
+        {
+            TcsHitPoint leftArm = TcsProjector.GetArmAnchor(isLeft: true);
+            TcsHitPoint rightArm = TcsProjector.GetArmAnchor(isLeft: false);
+            LH_Flags armFlags = ResolveEms(LH_Flags.ActiveBraking | LH_Flags.PreferEms);
+
+            _batch[0] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                LH_ZoneHint.Torso,
+                LH_Flags.SuppressEms,
+                0.0f, 0.25f, 0.95f,
+                0.65f,
+                ScaleEnergy(0.75f),
+                0.65f,
+                95.0f,
+                -25.0f,
+                160.0f,
+                LH_WaveShape.Sine,
+                EffectTags.TestPulse);
+
+            _batch[1] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                leftArm.ZoneHint,
+                armFlags,
+                leftArm.X, leftArm.Y, leftArm.Z,
+                0.28f,
+                ScaleEnergy(0.65f),
+                0.80f,
+                145.0f,
+                -25.0f,
+                110.0f,
+                LH_WaveShape.Impulse,
+                EffectTags.TestPulse);
+
+            _batch[2] = LH_EventPacket.CreateParametric(
+                LH_BusID.UiFeedback,
+                rightArm.ZoneHint,
+                armFlags,
+                rightArm.X, rightArm.Y, rightArm.Z,
+                0.28f,
+                ScaleEnergy(0.65f),
+                0.80f,
+                145.0f,
+                -25.0f,
+                110.0f,
+                LH_WaveShape.Impulse,
+                EffectTags.TestPulse);
+
+            return _transport.SendBatch(_batch, 3);
+        }
+
+        // ====================================================================
+        // Helpers
+        // ====================================================================
+
+        private LH_Flags ResolveEms(LH_Flags requested)
+        {
+            if (!_config.EnableEmsHints && (requested & LH_Flags.PreferEms) != 0)
+            {
+                return (requested & ~LH_Flags.PreferEms) | LH_Flags.SuppressEms;
+            }
+            return requested;
+        }
+
+        private float ScaleEnergy(float raw)
+        {
+            float mult = _config.GlobalIntensity;
+            if (float.IsNaN(mult) || float.IsInfinity(mult)) mult = 1.0f;
+            mult = Clamp(mult, 0.25f, 2.0f);
+            return Clamp(raw * mult, 0.01f, LH_IpcConstants.MaxEnergy);
+        }
+
+        private static float Lerp(float a, float b, float t) => a + (b - a) * Clamp(t, 0f, 1f);
+
+        private static float Clamp(float v, float min, float max)
+        {
+            if (v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+    }
+}

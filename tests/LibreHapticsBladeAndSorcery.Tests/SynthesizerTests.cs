@@ -1,0 +1,340 @@
+using System;
+using System.Collections.Generic;
+using LibreHaptics.BladeAndSorcery.Protocol;
+using LibreHaptics.BladeAndSorcery.Spatial;
+using LibreHaptics.BladeAndSorcery.Synthesis;
+using Xunit;
+
+namespace LibreHaptics.BladeAndSorcery.Tests
+{
+    internal sealed class RecordingTransport : ILhTransport
+    {
+        public readonly List<LH_EventPacket[]> Batches = new();
+
+        public LhTransportKind ActiveTransport => LhTransportKind.Udp;
+        public string ActiveTransportDescription => "RecordingTransport";
+        public long PacketsSent { get; private set; }
+        public long SendErrors => 0;
+
+        public bool Send(in LH_EventPacket packet)
+        {
+            Batches.Add(new[] { packet });
+            PacketsSent++;
+            return true;
+        }
+
+        public bool SendBatch(LH_EventPacket[] packets, int count)
+        {
+            var copy = new LH_EventPacket[count];
+            Array.Copy(packets, copy, count);
+            Batches.Add(copy);
+            PacketsSent += count;
+            return true;
+        }
+
+        public void ReconfigureUdp(string host, int port) { }
+        public void Dispose() { }
+
+        public LH_EventPacket[] LastBatch => Batches[^1];
+        public void Clear() => Batches.Clear();
+    }
+
+    public sealed class SynthesizerTests
+    {
+        private static void AssertAbiV11Valid(LH_EventPacket p)
+        {
+            Assert.Equal(LH_PayloadType.Parametric, p.payload_type);
+            Assert.NotEqual(0u, p.effect_hash);
+            bool prefer = (p.flags & LH_Flags.PreferEms) != 0;
+            bool suppress = (p.flags & LH_Flags.SuppressEms) != 0;
+            Assert.True(prefer ^ suppress, $"Packet 0x{p.effect_hash:X8} must set strictly PreferEms XOR SuppressEms (flags={p.flags})");
+            Assert.False((p.flags & LH_Flags.Penetration) != 0);
+            Assert.InRange(p.spread_radius, 0.01f, 2.50f);
+            Assert.InRange(p.energy, 0.0f, 2.0f);
+            Assert.InRange(p.attack_sharpness, 0.0f, 1.0f);
+            Assert.InRange(p.base_freq_hz, 5.0f, 500.0f);
+            Assert.InRange(p.decay_ms, 1.0f, 2000.0f);
+        }
+
+        [Fact]
+        public void PlayerDamage_AllArchetypes_AndDeepPierceExit_AndDeath()
+        {
+            var tx = new RecordingTransport();
+            var cfg = new LhModConfig();
+            var synth = new BasHapticSynthesizer(tx, cfg);
+
+            // 1. Left-flank Slash -> single packet on pure cylinder, PreferEms | ActiveBraking
+            var leftFlank = new TcsHitPoint(-1f, 0.1f, 0f, LH_ZoneHint.Torso, false);
+            Assert.True(synth.EmitPlayerDamage(in leftFlank, DamageKind.Slash, 20f, 100f, false, false, 1000));
+            Assert.Single(tx.LastBatch);
+            var p = tx.LastBatch[0];
+            AssertAbiV11Valid(p);
+            Assert.Equal(LH_BusID.CriticalImpact, p.bus_id);
+            Assert.Equal(EffectTags.PlayerDamage_Slash, p.effect_hash);
+            Assert.Equal(-1f, p.entry_pos_x, 4);
+            Assert.Equal(0f, p.entry_pos_z, 4);
+            Assert.True((p.flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) == (LH_Flags.PreferEms | LH_Flags.ActiveBraking));
+
+            // 2. Deep through-torso Pierce -> 2 packets: entry + opposite exit (-ux, y, -uz)
+            var frontHit = new TcsHitPoint(0.2f, 0.3f, 0.98f, LH_ZoneHint.Torso, false);
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 28f, 100f, deepThroughTorso: true, false, 1000));
+            Assert.Equal(2, tx.LastBatch.Length);
+            AssertAbiV11Valid(tx.LastBatch[0]);
+            AssertAbiV11Valid(tx.LastBatch[1]);
+            Assert.Equal(EffectTags.PlayerDamage_Pierce, tx.LastBatch[0].effect_hash);
+            Assert.InRange(tx.LastBatch[0].spread_radius, 0.14f, 0.22f);
+            Assert.Equal(EffectTags.PlayerDamage_PierceExit, tx.LastBatch[1].effect_hash);
+            Assert.Equal(-0.2f, tx.LastBatch[1].entry_pos_x, 4);
+            Assert.Equal(-0.98f, tx.LastBatch[1].entry_pos_z, 4);
+            Assert.True((tx.LastBatch[1].flags & LH_Flags.SuppressEms) != 0);
+
+            // 3. Headshot -> 2 packets (Head + Torso collarbone), Headshot flag set
+            var headHit = new TcsHitPoint(0f, 1.35f, 1f, LH_ZoneHint.Head, true);
+            Assert.True(synth.EmitPlayerDamage(in headHit, DamageKind.Blunt, 18f, 100f, false, false, 1000));
+            Assert.Equal(2, tx.LastBatch.Length);
+            Assert.Equal(LH_ZoneHint.Head, tx.LastBatch[0].zone_hint);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.Headshot) != 0);
+            Assert.Equal(LH_ZoneHint.Torso, tx.LastBatch[1].zone_hint);
+            Assert.True((tx.LastBatch[1].flags & LH_Flags.SuppressEms) != 0);
+
+            // 4. Massive Blunt boss shockwave -> BypassLimiter | SuppressEms
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Blunt, 45f, 100f, false, isMassiveShockwave: true, 1200));
+            Assert.True((tx.LastBatch[0].flags & (LH_Flags.BypassLimiter | LH_Flags.SuppressEms)) == (LH_Flags.BypassLimiter | LH_Flags.SuppressEms));
+
+            // 5. Lightning (PreferEms), Fire (SuppressEms), Gravity (SuppressEms, wide spread 1.25..1.80)
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Lightning, 15f, 100f, false, false, 1300));
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+            Assert.InRange(tx.LastBatch[0].base_freq_hz, 185f, 260f);
+
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Fire, 10f, 100f, false, false, 1300));
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, false, 1300));
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.InRange(tx.LastBatch[0].spread_radius, 1.25f, 1.80f);
+
+            // 6. PlayerDeath -> omnidirectional (0,0,0), spread 1.40, BypassLimiter | SuppressEms
+            Assert.True(synth.EmitPlayerDeath());
+            var death = tx.LastBatch[0];
+            AssertAbiV11Valid(death);
+            Assert.Equal(EffectTags.PlayerDeath, death.effect_hash);
+            Assert.Equal(0f, death.entry_pos_x);
+            Assert.Equal(0f, death.entry_pos_y);
+            Assert.Equal(0f, death.entry_pos_z);
+            Assert.Equal(1.40f, death.spread_radius, 3);
+            Assert.True((death.flags & (LH_Flags.BypassLimiter | LH_Flags.SuppressEms)) == (LH_Flags.BypassLimiter | LH_Flags.SuppressEms));
+        }
+
+        [Fact]
+        public void Melee_AntiSpam_VelocityThreshold_TwoHanded_Parry_Shield_Dismember_Unstick_Kick()
+        {
+            var tx = new RecordingTransport();
+            var cfg = new LhModConfig();
+            var synth = new BasHapticSynthesizer(tx, cfg);
+
+            // Below min velocity (1.4 m/s) -> ignored
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 1.2f, false, 1000));
+            Assert.Empty(tx.Batches);
+
+            // Valid right-hand flesh hit
+            Assert.True(synth.EmitMeleeHit(HandMask.Right, 4.5f, false, 1000));
+            Assert.Single(tx.LastBatch);
+            Assert.Equal(EffectTags.MeleeHit_Right, tx.LastBatch[0].effect_hash);
+            Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[0].zone_hint);
+
+            // Anti-spam cooldown: 20ms later on same hand -> blocked; left hand is independent -> allowed!
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 6.0f, false, 1020));
+            Assert.True(synth.EmitMeleeHit(HandMask.Left, 5.0f, isMetalOrArmor: true, 1020));
+            Assert.Equal(EffectTags.MeleeHitMetal_Left, tx.LastBatch[0].effect_hash);
+            Assert.InRange(tx.LastBatch[0].base_freq_hz, 160f, 220f);
+
+            // Two-handed strike after cooldown -> 3-packet single batch (LeftArm + RightArm + Torso)
+            Assert.True(synth.EmitMeleeHit(HandMask.Both, 7.0f, false, 1100));
+            Assert.Equal(3, tx.LastBatch.Length);
+            Assert.Equal(LH_ZoneHint.ArmLeft, tx.LastBatch[0].zone_hint);
+            Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[1].zone_hint);
+            Assert.Equal(LH_ZoneHint.Torso, tx.LastBatch[2].zone_hint);
+            Assert.True((tx.LastBatch[2].flags & LH_Flags.SuppressEms) != 0);
+
+            // Parry, Shield block, Dismember, Unstick, Punch, Kick
+            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Right, isShield: false, 5.0f, 1200));
+            Assert.Equal(EffectTags.MeleeParry_Right, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) != 0);
+
+            Assert.True(synth.EmitParryOrShieldBlock(HandMask.Left, isShield: true, 6.0f, 1200));
+            Assert.Equal(EffectTags.ShieldBlock_Left, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.EmitMeleeDismember(HandMask.Right, 1300));
+            Assert.Equal(EffectTags.MeleeDismember_Right, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.EmitWeaponUnstick(HandMask.Left, 1300));
+            Assert.Equal(EffectTags.WeaponUnstick_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+
+            Assert.True(synth.EmitPunchHit(isLeft: true, 4.0f, 1400));
+            Assert.Equal(EffectTags.PunchHit_Left, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.EmitKickHit(5.0f, 1400));
+            Assert.Equal(EffectTags.KickHit, tx.LastBatch[0].effect_hash);
+            Assert.Equal(LH_ZoneHint.Feet, tx.LastBatch[0].zone_hint);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+
+            foreach (var b in tx.Batches)
+                foreach (var pkt in b)
+                    AssertAbiV11Valid(pkt);
+        }
+
+        [Fact]
+        public void Magic_Bow_Holsters_Vitals_And_EmsHintsToggle_WorkAsSpecified()
+        {
+            var tx = new RecordingTransport();
+            var cfg = new LhModConfig();
+            var synth = new BasHapticSynthesizer(tx, cfg);
+
+            // Modded spell classification fallback
+            Assert.Equal(SpellElement.Fire, BasHapticSynthesizer.ClassifySpellElement("Fire"));
+            Assert.Equal(SpellElement.Lightning, BasHapticSynthesizer.ClassifySpellElement("Lightning"));
+            Assert.Equal(SpellElement.Gravity, BasHapticSynthesizer.ClassifySpellElement("Gravity"));
+            Assert.Equal(SpellElement.Generic, BasHapticSynthesizer.ClassifySpellElement("CustomFrostModSpell"));
+
+            // Spell charge & cast
+            Assert.True(synth.TickSpellCharge(true, SpellElement.Lightning, 0.8f, isSpraying: true, 2000));
+            Assert.Equal(EffectTags.SpellCharge_Lightning_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+
+            Assert.True(synth.TickSpellCharge(false, SpellElement.Generic, 0.5f, false, 2000));
+            Assert.Equal(EffectTags.SpellCharge_Generic_Right, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+
+            Assert.True(synth.EmitSpellCast(true, SpellElement.Gravity, 0.9f));
+            Assert.Equal(2, tx.LastBatch.Length); // Arm + Shoulder wrap
+            Assert.Equal(EffectTags.SpellCast_Gravity_Left, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.TickSpellMergeCharge(SpellElement.Fire, 0.7f, 2000));
+            Assert.Equal(3, tx.LastBatch.Length);
+            Assert.Equal(EffectTags.SpellMerge_Charge, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.EmitSpellMergeCast(SpellElement.Lightning));
+            Assert.Equal(3, tx.LastBatch.Length);
+            Assert.Equal(EffectTags.SpellMerge_Cast, tx.LastBatch[0].effect_hash);
+
+            Assert.True(synth.TickTelekinesisHold(true, 15f, 2000));
+            Assert.Equal(EffectTags.Telekinesis_Hold_Left, tx.LastBatch[0].effect_hash);
+            Assert.True(synth.EmitTelekinesisImpulse(false, isPush: true));
+            Assert.Equal(EffectTags.Telekinesis_Push_Right, tx.LastBatch[0].effect_hash);
+            Assert.True(synth.TickWeaponImbue(true, SpellElement.Fire, 0.6f, 2000));
+            Assert.Equal(EffectTags.WeaponImbue_Left, tx.LastBatch[0].effect_hash);
+
+            // Bow
+            Assert.True(synth.TickBowDraw(0.6f, 2000));
+            Assert.Equal(2, tx.LastBatch.Length);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(synth.EmitBowRelease(bowHandIsLeft: true, 0.85f));
+            Assert.Equal(2, tx.LastBatch.Length);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+
+            // Holsters, Grab, Heal, Focus, Land, Water, Drowning
+            Assert.True(synth.EmitHolster(HolsterSlotKind.BackLeft, true, 2000));
+            Assert.Equal(EffectTags.Holster_BackLeft, tx.LastBatch[0].effect_hash);
+            Assert.Equal(-0.55f, tx.LastBatch[0].entry_pos_x, 4);
+            Assert.Equal(0.65f, tx.LastBatch[0].entry_pos_y, 4);
+            Assert.Equal(-0.90f, tx.LastBatch[0].entry_pos_z, 4);
+
+            Assert.True(synth.EmitGrab(false, 2000));
+            Assert.Equal(EffectTags.Grab_Right, tx.LastBatch[0].effect_hash);
+            Assert.True(synth.EmitHeal(25f, 2000));
+            Assert.Equal(EffectTags.HealPotion, tx.LastBatch[0].effect_hash);
+            Assert.True(synth.EmitFocusTransition(true, 2000));
+            Assert.Equal(EffectTags.FocusEnter, tx.LastBatch[0].effect_hash);
+            Assert.True(synth.EmitLandImpact(8.0f, 2000));
+            Assert.Equal(2, tx.LastBatch.Length); // Heavy drop: Feet + lower Torso
+            Assert.True(synth.EmitWaterSplash(4.0f, 2000));
+            Assert.Equal(EffectTags.WaterSplash, tx.LastBatch[0].effect_hash);
+
+            // Heartbeat: silent at 50% HP, fires lub & dub at 15% HP at exact (-0.30, 0.65, 0.95)
+            Assert.False(synth.TickHeartbeat(50f, 100f, false, 3000));
+            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3000)); // lub
+            Assert.Equal(EffectTags.Heartbeat, tx.LastBatch[0].effect_hash);
+            Assert.Equal(-0.30f, tx.LastBatch[0].entry_pos_x, 4);
+            Assert.Equal(0.65f, tx.LastBatch[0].entry_pos_y, 4);
+            Assert.Equal(0.95f, tx.LastBatch[0].entry_pos_z, 4);
+            Assert.True(synth.TickHeartbeat(15f, 100f, false, 3180)); // dub 180ms later
+            Assert.Equal(68.0f, tx.LastBatch[0].base_freq_hz, 2);
+
+            // EnableEmsHints = false converts PreferEms -> SuppressEms everywhere!
+            cfg.EnableEmsHints = false;
+            tx.Clear();
+            Assert.True(synth.EmitMeleeHit(HandMask.Right, 6.0f, true, 5000));
+            Assert.True(synth.EmitTestPulse());
+            foreach (var b in tx.Batches)
+            {
+                foreach (var pkt in b)
+                {
+                    AssertAbiV11Valid(pkt);
+                    Assert.True((pkt.flags & LH_Flags.SuppressEms) != 0);
+                    Assert.False((pkt.flags & LH_Flags.PreferEms) != 0);
+                }
+            }
+        }
+
+        [Fact]
+        public void CategoryToggles_IntensityScaling_HeartbeatAcceleration_AndUnderwaterDrowning()
+        {
+            var tx = new RecordingTransport();
+            var cfg = new LhModConfig { GlobalIntensity = 0.5f };
+            var synth = new BasHapticSynthesizer(tx, cfg);
+
+            var hit = new TcsHitPoint(0f, 0f, 1f, LH_ZoneHint.Torso, false);
+
+            // GlobalIntensity 0.5x vs 1.5x energy scaling
+            Assert.True(synth.EmitPlayerDamage(in hit, DamageKind.Slash, 20f, 100f, false, false, 1000));
+            float lowEnergy = tx.LastBatch[0].energy;
+
+            cfg.GlobalIntensity = 1.5f;
+            Assert.True(synth.EmitPlayerDamage(in hit, DamageKind.Slash, 20f, 100f, false, false, 1200));
+            float highEnergy = tx.LastBatch[0].energy;
+            Assert.True(highEnergy > lowEnergy * 2.0f);
+
+            // Category gating
+            cfg.EnableDamage = false;
+            Assert.False(synth.EmitPlayerDamage(in hit, DamageKind.Slash, 20f, 100f, false, false, 1400));
+            cfg.EnableMelee = false;
+            Assert.False(synth.EmitMeleeHit(HandMask.Right, 5f, false, 1400));
+            cfg.EnableMagic = false;
+            Assert.False(synth.EmitSpellCast(true, SpellElement.Fire, 0.8f));
+            cfg.EnableBow = false;
+            Assert.False(synth.EmitBowRelease(true, 0.8f));
+            cfg.EnableHolsters = false;
+            Assert.False(synth.EmitHolster(HolsterSlotKind.HipsRight, true, 1400));
+            cfg.EnableVitalsAndEnv = false;
+            Assert.False(synth.EmitWaterSplash(5f, 1400));
+
+            // Re-enable vitals to verify Heartbeat BPM acceleration & Underwater distress
+            cfg.EnableVitalsAndEnv = true;
+            synth.ResetState();
+            tx.Clear();
+
+            // At 28% HP (~76 BPM -> ~789ms period): lub at 1000, dub at 1180, NO lub yet at 1500
+            Assert.True(synth.TickHeartbeat(28f, 100f, false, 1000));
+            Assert.True(synth.TickHeartbeat(28f, 100f, false, 1180));
+            Assert.False(synth.TickHeartbeat(28f, 100f, false, 1500));
+
+            // At 2% HP (~128 BPM -> ~469ms period): lub fires at 1500!
+            Assert.True(synth.TickHeartbeat(2f, 100f, false, 1500));
+
+            // Underwater: first frame arms timer, pulse fires at +1900ms, accelerates after 15s submerged
+            Assert.False(synth.TickUnderwater(true, false, 10000));
+            Assert.True(synth.TickUnderwater(true, false, 11900));
+            Assert.Equal(EffectTags.DrowningPulse, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(synth.TickUnderwater(true, false, 26000));
+            float distressedEnergy = tx.LastBatch[0].energy;
+            Assert.True(distressedEnergy > 0.35f);
+            Assert.False(synth.TickUnderwater(false, false, 26100));
+
+            // Master Enabled = false blocks normal effects
+            cfg.Enabled = false;
+            Assert.False(synth.TickUnderwater(true, false, 28000));
+        }
+    }
+}

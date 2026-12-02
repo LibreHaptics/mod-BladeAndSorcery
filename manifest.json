@@ -1,0 +1,7 @@
+{
+  "Name": "LibreHaptics",
+  "Description": "Native LibreHaptics ABI v1.1 + LHFX v1.1 full-body haptic integration for Blade & Sorcery (Nomad & PCVR).",
+  "Author": "LibreHaptics",
+  "ModVersion": "1.0.0",
+  "GameVersion": "1.0.0.0"
+}
