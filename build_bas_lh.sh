@@ -27,10 +27,16 @@ if cat.get("schemaVersion") != 3:
 standalone = cat.get("targets", {}).get("standalone", {})
 if standalone.get("androidPackageName") != "com.Warpfrog.BladeAndSorcery":
     sys.exit("ERROR: standalone androidPackageName mismatch")
-if standalone.get("detection", {}).get("versionSource") != "version_file":
-    sys.exit("ERROR: standalone detection.versionSource must be 'version_file'")
+if standalone.get("install", {}).get("mode") != "in_game_mod_manager":
+    sys.exit("ERROR: standalone install.mode must be 'in_game_mod_manager'")
+if not standalone.get("install", {}).get("instructions"):
+    sys.exit("ERROR: standalone install.instructions must be non-empty")
 if standalone.get("uninstall", {}).get("uninstallApk") is not False:
     sys.exit("ERROR: standalone uninstall.uninstallApk MUST be false for commercial game!")
+
+pcvr = cat.get("targets", {}).get("pcvr", {})
+if pcvr.get("detection", {}).get("versionSource") != "version_file":
+    sys.exit("ERROR: pcvr detection.versionSource must be 'version_file'")
 
 if cat.get("version") != manifest["ModVersion"]:
     sys.exit(f"ERROR: Version mismatch: manifest.json={manifest['ModVersion']} vs librehaptics-mod.json={cat.get('version')}")

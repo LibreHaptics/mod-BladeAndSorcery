@@ -38,8 +38,10 @@ jobs:
           assert cat["schemaVersion"] == 3, "schemaVersion must be 3"
           standalone = cat["targets"]["standalone"]
           assert standalone["androidPackageName"] == "com.Warpfrog.BladeAndSorcery"
-          assert standalone["detection"]["versionSource"] == "version_file"
+          assert standalone["install"]["mode"] == "in_game_mod_manager"
+          assert standalone["install"]["instructions"]
           assert standalone["uninstall"]["uninstallApk"] is False
+          assert cat["targets"]["pcvr"]["detection"]["versionSource"] == "version_file"
           assert cat["version"] == manifest["ModVersion"], "Version mismatch"
           print("JSON validation passed.")
           PY

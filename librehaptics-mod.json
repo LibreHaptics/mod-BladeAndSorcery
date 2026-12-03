@@ -18,64 +18,24 @@
       "launchAfterInstall": true,
       "detection": {
         "matchMode": "all",
-        "versionSource": "version_file",
+        "versionSource": "auto",
         "rules": [
           {
             "type": "apk",
             "packageName": "com.Warpfrog.BladeAndSorcery"
-          },
-          {
-            "type": "version_file",
-            "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "Mods/LibreHaptics",
-            "fileName": "manifest.json",
-            "jsonProperty": "ModVersion"
-          },
-          {
-            "type": "file",
-            "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "Mods/LibreHaptics",
-            "fileName": "LibreHapticsBladeAndSorcery.dll"
           }
         ]
       },
       "install": {
-        "steps": [
-          {
-            "kind": "mod_zip",
-            "fileName": "LibreHaptics-BladeAndSorcery-1.0.0.zip",
-            "assetPattern": "LibreHaptics-BladeAndSorcery-*.zip",
-            "targetPath": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods",
-            "safRelativeSubPath": "Mods",
-            "requiresSaf": true,
-            "writeVersionMarker": true,
-            "downloadUrl": "",
-            "sha256": ""
-          }
-        ]
+        "mode": "in_game_mod_manager",
+        "badge": "IN-GAME MOD",
+        "instructions": "Open Blade & Sorcery: Nomad -> Mods -> search for \"LibreHaptics\" and install it directly inside the game.",
+        "steps": []
       },
       "uninstall": {
         "uninstallApk": false,
         "removeLocalPack": true,
-        "deleteTrackedFiles": true,
-        "deleteFiles": [
-          {
-            "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "Mods/LibreHaptics",
-            "fileName": "manifest.json"
-          },
-          {
-            "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "Mods/LibreHaptics",
-            "fileName": "LibreHapticsBladeAndSorcery.dll"
-          }
-        ],
-        "deleteFolders": [
-          "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics"
-        ],
-        "preservePaths": [
-          "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Saves"
-        ]
+        "deleteTrackedFiles": false
       }
     },
     "pcvr": {
