@@ -296,15 +296,15 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
                 case DamageKind.Gravity:
                 default:
                 {
-                    // Gravity pushes often deal 0 HP damage (knockback/shockwave), so give a weighty bass floor
-                    float gravNorm = Clamp(damageAmount / 25f, 0.55f, 1.0f);
-                    baseFlags = LH_Flags.BypassLimiter | LH_Flags.SuppressEms;
-                    spread = Lerp(1.25f, 1.80f, gravNorm);
-                    energy = Lerp(0.95f, 1.65f, gravNorm);
-                    sharpness = 0.52f;
-                    baseFreq = Lerp(34f, 52f, gravNorm);
-                    freqGlide = -16f;
-                    decayMs = Lerp(200f, 340f, gravNorm);
+                    // Soft, wide enveloping push wave from the attack direction (gentle vibration, large spread)
+                    float gravNorm = Clamp(damageAmount / 25f, 0.35f, 1.0f);
+                    baseFlags = LH_Flags.SuppressEms;
+                    spread = Lerp(1.40f, 1.95f, gravNorm);
+                    energy = Lerp(0.28f, 0.52f, gravNorm);
+                    sharpness = 0.25f;
+                    baseFreq = Lerp(32f, 48f, gravNorm);
+                    freqGlide = -12f;
+                    decayMs = Lerp(210f, 300f, gravNorm);
                     wave = LH_WaveShape.Sine;
                     hash = EffectTags.PlayerDamage_Gravity;
                     break;

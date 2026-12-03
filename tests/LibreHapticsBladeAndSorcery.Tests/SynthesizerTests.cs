@@ -125,11 +125,11 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Fire, 10f, 100f, false, false, 1300));
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
 
-            // Gravity Push (BypassLimiter | SuppressEms, wide spread 1.25..1.80, weighty floor & 280 ms dedup cooldown)
+            // Gravity Push (SuppressEms, soft vibration 0.28..0.52, large directional spread 1.40..1.95, 280 ms dedup)
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1300));
-            Assert.True((tx.LastBatch[0].flags & (LH_Flags.BypassLimiter | LH_Flags.SuppressEms)) == (LH_Flags.BypassLimiter | LH_Flags.SuppressEms));
-            Assert.InRange(tx.LastBatch[0].spread_radius, 1.25f, 1.80f);
-            Assert.True(tx.LastBatch[0].energy >= 0.95f);
+            Assert.Equal(LH_Flags.SuppressEms, tx.LastBatch[0].flags);
+            Assert.InRange(tx.LastBatch[0].spread_radius, 1.40f, 1.95f);
+            Assert.InRange(tx.LastBatch[0].energy, 0.28f, 0.55f);
             Assert.False(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1450)); // Deduped within 280 ms!
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1600));
 
