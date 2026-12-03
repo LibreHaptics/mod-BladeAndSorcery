@@ -10,7 +10,7 @@ Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** s
   2. **Quest Nomad & PCVR Fallback:** Non-blocking `System.Net.Sockets.Socket` UDP to `127.0.0.1:19800` (configurable via VR Mod Options or `LH_UDP_HOST` / `LH_UDP_PORT`).
   3. **Nomad IL2CPP Emergency Fallback:** Automatically switches to native Android SDK `java.net.DatagramSocket` via `UnityEngine.AndroidJavaObject` if C# sockets are ever unavailable.
 - **Pure 3D Torso Coordinate Space (TCS):** Projects hits onto the normalized unit torso cylinder `(ux, y, uz)` relative to live VR head horizontal yaw — zero Z-flattening, zero flank duplication, plus canonical anatomical anchors (`Head Y=+1.35`, `Arms (±1.40, 0.35, 0.25)`, `Hands (±1.80, 0.20, 0.50)`, `Feet Y=-1.25`, `Heart (-0.30, 0.65, 0.95)`).
-- **Strict Explicit EMS Modality (`ABI v1.1`):** Every packet explicitly sets either `PreferEms` (sharp slashes/pierces, lightning, parries, shield blocks, weapon impacts, bow snap) or `SuppressEms` (fire, gravity shockwaves, explosions/death, unstick, bow draw, telekinesis, holsters, grab, healing, heartbeat, Focus slow-mo, landings, water/drowning), with a global **EMS Hints** toggle in Mod Options.
+- **Strict Explicit EMS Modality (`ABI v1.1`):** Every packet explicitly sets either `PreferEms` (parries, shield blocks, player Lightning sparks/casts, incoming Lightning shock, direct arm/hand damage, heavy combat strikes & dismemberment) or `SuppressEms` (torso/head/feet physical hits, arrows, light/medium melee swings, fire, gravity, bow draw/release, telekinesis, holsters, grab, healing, heartbeat, Focus slow-mo, landings, water/drowning), with a global **EMS Hints** toggle in Mod Options.
 - **Zero Frame-Pacing Stall & Clean Level Transitions:** Zero background threads, zero `unsafe` blocks, zero per-frame heap allocations, and strict unbind-before-bind lifecycle across `onPossess` / `onUnpossess` / `onLevelLoad` / `onLevelUnload`.
 
 ---
@@ -71,24 +71,24 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 
 | Category | Effect Tag (`metadata.id`, case-insensitive) | Default EMS Mode | Notes |
 |---|---|---|---|
-| **Player Damage & Death** | `PlayerDamage_Slash` | `PreferEms` | Sharp 125–168 Hz directional cut (`ActiveBraking`) |
-| | `PlayerDamage_Pierce` | `PreferEms` | Tight `0.14–0.22 m` spread pierce (`ActiveBraking`) |
-| | `PlayerDamage_PierceExit` | `SuppressEms` | Opposite-cylinder `(-ux, y, -uz)` exit pulse on deep torso penetration |
-| | `PlayerDamage_Blunt` | `PreferEms` / `SuppressEms` | `PreferEms` for normal hits; `BypassLimiter \| SuppressEms` for heavy/boss slams |
+| **Player Damage & Death** | `PlayerDamage_Slash` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | 4-step directional torso slash trajectory (`50 ms` cadence from real `impactVelocity`) |
+| | `PlayerDamage_Pierce` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | Dedicated high-impact arrow/bolt & thrust punch (`130–195 ms` ERM spin-up, `BypassLimiter`) |
+| | `PlayerDamage_PierceExit` | `SuppressEms` | Opposite-cylinder `(-ux, y, -uz)` exit pulse on deep sword/spear torso skewers (excluded for arrows) |
+| | `PlayerDamage_Blunt` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | Punchy torso/head impact (`BypassLimiter`); massive shockwave for heavy/boss slams |
 | | `PlayerDamage_Lightning` | `PreferEms` | Intense full-body shock (Torso + dual-arm EMS spasm, `BypassLimiter \| ActiveBraking`, high floor even on small mage ticks) |
 | | `PlayerDamage_Fire` | `SuppressEms` | Warm undulating `58–92 Hz` Noise wave |
-| | `PlayerDamage_Gravity` | `SuppressEms` | Wide `1.25–1.80 m` low-frequency shockwave |
+| | `PlayerDamage_Gravity` | `SuppressEms` | Soft wide directional push wave (`spread 1.40–1.95 m`) |
 | | `PlayerDeath` | `SuppressEms` | Omnidirectional `(0, 0, 0)`, `spread = 1.40 m`, `BypassLimiter` |
-| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `PreferEms` (2H torso & wall taps: `SuppressEms`) | Crisp kinetic feedback (`>= 1.6 m/s`, scaled clearly below incoming damage; static wall bumps `< 4.0 m/s` ignored) |
-| | `MeleeHitMetal_Left`, `MeleeHitMetal_Right`, `MeleeHitMetal_TwoHanded` | `PreferEms` (2H torso: `SuppressEms`) | Crisp `162–218 Hz` steel/armor clash |
-| | `PunchHit_Left`, `PunchHit_Right` | `PreferEms` | Crisp hand-zone unarmed strike (ignores static walls) |
+| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `SuppressEms` (`PreferEms` on heavy hits `>= 6.8 m/s`) | Crisp ERM-tuned combat feedback (`60–92 ms`, scaled below incoming damage; static walls `< 4.0 m/s` ignored) |
+| | `MeleeHitMetal_Left`, `MeleeHitMetal_Right`, `MeleeHitMetal_TwoHanded` | `SuppressEms` (`PreferEms` on heavy metal `>= 5.2 m/s`) | Crisp `162–218 Hz` steel/armor clash |
+| | `PunchHit_Left`, `PunchHit_Right` | `SuppressEms` (`PreferEms` on heavy `>= 6.0 m/s`) | Crisp hand-zone unarmed strike (ignores static walls) |
 | | `KickHit` | `SuppressEms` | `Feet` zone (`Y = -1.25`) |
-| | `MeleeDismember_Left`, `MeleeDismember_Right` | `PreferEms` | Crisp dismemberment/decapitation accent |
+| | `MeleeDismember_Left`, `MeleeDismember_Right` | `PreferEms` | Heavy dismemberment/decapitation accent |
 | | `WeaponUnstick_Left`, `WeaponUnstick_Right` | `SuppressEms` | Subtle blade pull-out tug |
 | | `MeleeParry_Left`, `MeleeParry_Right` | `PreferEms` | Sharp weapon parry clang |
-| | `ShieldBlock_Left`, `ShieldBlock_Right` | `PreferEms` | Resonant shield block impact |
+| | `ShieldBlock_Left`, `ShieldBlock_Right` | `PreferEms` (arm) + `SuppressEms` (chest) | Resonant shield block impact + grounded vest shock transfer |
 | **Archery** | `BowDraw` | `SuppressEms` | Delta-driven gentle upper-back (`Z = -0.95`) + balanced front tension while actively drawing |
-| | `BowRelease` | `PreferEms` | Elastic bow-arm + string-hand release snap |
+| | `BowRelease` | `SuppressEms` | Elastic bow-arm + string-hand release snap |
 | **Magic & Telekinesis** | `SpellCharge_Fire_Left`, `SpellCharge_Fire_Right` | `SuppressEms` | Warm `62–108 Hz` charge hum |
 | | `SpellCharge_Lightning_Left`, `SpellCharge_Lightning_Right` | `PreferEms` + `SuppressEms` | Continuous gentle vibro hum + crisp Anti-Tetanus-safe EMS arc sparks (`44 ms` every `>= 265 ms`) |
 | | `SpellCharge_Gravity_Left`, `SpellCharge_Gravity_Right` | `SuppressEms` | Deep `30–54 Hz` gravity pulse |

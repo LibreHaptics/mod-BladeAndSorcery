@@ -243,6 +243,105 @@ namespace LibreHaptics.BladeAndSorcery.Spatial
                 false);
         }
 
+        /// <summary>
+        /// Projects a Unity world-space blade impact velocity onto the unit torso cylinder tangent plane
+        /// at <paramref name="center"/>, yielding a normalized 2D slash direction
+        /// (<paramref name="dirAzimuth"/> along increasing cylinder angle theta = atan2(ux, uz),
+        /// <paramref name="dirY"/> along vertical +Up/-Down).
+        /// Falls back to a natural diagonal torso cut when velocity is near zero.
+        /// </summary>
+        public static void ProjectSlashTangent(
+            in TcsHitPoint center,
+            Vec3 worldVelocity,
+            Vec3 playerForward,
+            out float dirAzimuth,
+            out float dirY)
+        {
+            float fx = 0f;
+            float fz = 1f;
+            if (playerForward.IsFinite())
+            {
+                float flenSq = playerForward.X * playerForward.X + playerForward.Z * playerForward.Z;
+                if (flenSq > 1e-6f)
+                {
+                    float inv = 1f / (float)Math.Sqrt(flenSq);
+                    fx = playerForward.X * inv;
+                    fz = playerForward.Z * inv;
+                }
+            }
+
+            float rx = fz;
+            float rz = -fx;
+
+            // Normalize center XZ onto unit circle
+            float cx = center.X;
+            float cz = center.Z;
+            float cLenSq = cx * cx + cz * cz;
+            if (cLenSq > 1e-6f)
+            {
+                float invC = 1f / (float)Math.Sqrt(cLenSq);
+                cx *= invC;
+                cz *= invC;
+            }
+            else
+            {
+                cx = 0f;
+                cz = 1f;
+            }
+
+            if (worldVelocity.IsFinite())
+            {
+                float vx = worldVelocity.X * rx + worldVelocity.Z * rz; // +Right, -Left
+                float vy = worldVelocity.Y;                             // +Up, -Down
+                float vz = worldVelocity.X * fx + worldVelocity.Z * fz; // +Front, -Back
+
+                // Tangent vector of (sin(theta), cos(theta)) w.r.t. theta is (cos(theta), -sin(theta)) = (cz, -cx)
+                float vTang = vx * cz - vz * cx;
+                float tangLenSq = vTang * vTang + vy * vy;
+                if (tangLenSq >= 0.04f) // >= 0.2 m/s tangential blade motion
+                {
+                    float invT = 1f / (float)Math.Sqrt(tangLenSq);
+                    dirAzimuth = vTang * invT;
+                    dirY = vy * invT;
+                    return;
+                }
+            }
+
+            // Natural fallback diagonal slash across the torso (shoulder -> opposite hip)
+            dirAzimuth = cx >= 0f ? -0.78f : 0.78f;
+            dirY = -0.625f;
+        }
+
+        /// <summary>
+        /// Steps along a torso slash line centered at <paramref name="center"/> along (<paramref name="dirAzimuth"/>, <paramref name="dirY"/>)
+        /// by <paramref name="signedOffset"/> (radians azimuth / TCS units vertical), shifting vertical center if needed
+        /// so all steps in [-halfSpan..+halfSpan] span distinct torso rows without piling up on TorsoMinY/TorsoMaxY.
+        /// Always preserves unit cylinder invariant ux^2 + uz^2 == 1.
+        /// </summary>
+        public static TcsHitPoint StepTorsoAlongSlash(
+            in TcsHitPoint center,
+            float dirAzimuth,
+            float dirY,
+            float signedOffset,
+            float halfSpan = 0.72f)
+        {
+            float baseTheta = (float)Math.Atan2(center.X, center.Z);
+            float theta = baseTheta + signedOffset * dirAzimuth;
+            float ux = (float)Math.Sin(theta);
+            float uz = (float)Math.Cos(theta);
+
+            // Re-center vertical span inside [TorsoMinY, TorsoMaxY] so edge hits still draw a full line
+            float yHalfExtent = Math.Abs(halfSpan * dirY);
+            float minCenterY = TorsoMinY + yHalfExtent;
+            float maxCenterY = TorsoMaxY - yHalfExtent;
+            float effectiveCenterY = minCenterY <= maxCenterY
+                ? Clamp(center.Y, minCenterY, maxCenterY)
+                : 0f;
+
+            float y = Clamp(effectiveCenterY + signedOffset * dirY, TorsoMinY, TorsoMaxY);
+            return new TcsHitPoint(ux, y, uz, LH_ZoneHint.Torso, false);
+        }
+
         private static float Clamp(float v, float min, float max)
         {
             if (v < min) return min;

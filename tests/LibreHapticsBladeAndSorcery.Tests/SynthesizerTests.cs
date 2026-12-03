@@ -63,44 +63,74 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             var cfg = new LhModConfig();
             var synth = new BasHapticSynthesizer(tx, cfg);
 
-            // 1. Left-flank Slash -> single packet on pure cylinder, PreferEms | ActiveBraking
-            var leftFlank = new TcsHitPoint(-1f, 0.1f, 0f, LH_ZoneHint.Torso, false);
-            Assert.True(synth.EmitPlayerDamage(in leftFlank, DamageKind.Slash, 20f, 100f, false, false, 1000));
+            // 1a. Torso Slash -> 4-step moving trajectory (step 0 immediate + steps 1..3 at +50/+100/+150 ms), strictly SuppressEms!
+            var frontSlash = new TcsHitPoint(0f, 0.1f, 1f, LH_ZoneHint.Torso, false);
+            Assert.True(synth.EmitPlayerDamage(
+                in frontSlash, DamageKind.Slash, 20f, 100f, false, false, 1000,
+                isArrowOrBolt: false, slashDirAzimuth: 1.0f, slashDirY: 0.0f, hasSlashDirection: true));
             Assert.Single(tx.LastBatch);
-            var p = tx.LastBatch[0];
-            AssertAbiV11Valid(p);
-            Assert.Equal(LH_BusID.CriticalImpact, p.bus_id);
-            Assert.Equal(EffectTags.PlayerDamage_Slash, p.effect_hash);
-            Assert.Equal(-1f, p.entry_pos_x, 4);
-            Assert.Equal(0f, p.entry_pos_z, 4);
-            Assert.True((p.flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) == (LH_Flags.PreferEms | LH_Flags.ActiveBraking));
+            var s0 = tx.LastBatch[0];
+            AssertAbiV11Valid(s0);
+            Assert.Equal(LH_BusID.CriticalImpact, s0.bus_id);
+            Assert.Equal(EffectTags.PlayerDamage_Slash, s0.effect_hash);
+            Assert.True((s0.flags & (LH_Flags.SuppressEms | LH_Flags.BypassLimiter | LH_Flags.ActiveBraking))
+                        == (LH_Flags.SuppressEms | LH_Flags.BypassLimiter | LH_Flags.ActiveBraking));
+            Assert.False((s0.flags & LH_Flags.PreferEms) != 0, "Torso slash must NEVER trigger arm EMS");
+            Assert.True(s0.entry_pos_x < -0.55f);
 
-            // 2a. Embedded arrow Pierce (deepThroughTorso = false) -> ONLY 1 entry packet, NO exit pulse on back!
+            // Too early (+25 ms) -> no step yet
+            Assert.Equal(0, synth.TickPendingPaths(1025));
+            // Step 1 (+50 ms), Step 2 (+100 ms), Step 3 (+150 ms)
+            Assert.Equal(1, synth.TickPendingPaths(1050));
+            var s1 = tx.LastBatch[0];
+            Assert.Equal(1, synth.TickPendingPaths(1100));
+            var s2 = tx.LastBatch[0];
+            Assert.Equal(1, synth.TickPendingPaths(1150));
+            var s3 = tx.LastBatch[0];
+            Assert.Equal(0, synth.TickPendingPaths(1200)); // Path complete
+            Assert.True(s0.entry_pos_x < s1.entry_pos_x && s1.entry_pos_x < s2.entry_pos_x && s2.entry_pos_x < s3.entry_pos_x,
+                "4-step torso slash path must sweep monotonically across vest columns");
+            Assert.True(s3.entry_pos_x > 0.55f);
+
+            // 1b. Direct Arm Slash -> single packet with PreferEms (actually struck on arm!)
+            var leftArmHit = TcsProjector.GetArmAnchor(isLeft: true);
+            Assert.True(synth.EmitPlayerDamage(in leftArmHit, DamageKind.Slash, 18f, 100f, false, false, 1300));
+            Assert.Single(tx.LastBatch);
+            AssertAbiV11Valid(tx.LastBatch[0]);
+            Assert.Equal(LH_ZoneHint.ArmLeft, tx.LastBatch[0].zone_hint);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0, "Direct arm hit should engage arm EMS");
+
+            // 2a. Embedded arrow Pierce (low 10 HP damage, deepThroughTorso = false) -> strong punchy Torso hit, SuppressEms, NO exit pulse!
             var frontHit = new TcsHitPoint(0.2f, 0.3f, 0.98f, LH_ZoneHint.Torso, false);
-            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 16f, 100f, deepThroughTorso: false, false, 900));
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 10f, 100f, deepThroughTorso: false, false, 900, isArrowOrBolt: true));
             Assert.Single(tx.LastBatch);
             AssertAbiV11Valid(tx.LastBatch[0]);
             Assert.Equal(EffectTags.PlayerDamage_Pierce, tx.LastBatch[0].effect_hash);
-            Assert.InRange(tx.LastBatch[0].spread_radius, 0.14f, 0.22f);
+            Assert.True((tx.LastBatch[0].flags & (LH_Flags.SuppressEms | LH_Flags.BypassLimiter)) == (LH_Flags.SuppressEms | LH_Flags.BypassLimiter));
+            Assert.True(tx.LastBatch[0].energy >= 1.30f, "Arrow hit must feel unmistakable on ERM vests even at 10 HP damage");
+            Assert.True(tx.LastBatch[0].decay_ms >= 145f, "Arrow decay must allow full ERM motor spin-up");
+            Assert.InRange(tx.LastBatch[0].spread_radius, 0.38f, 0.50f);
 
-            // 2b. Deep through-torso blade/spear skewer -> 2 packets: entry + opposite exit (-ux, y, -uz)
-            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 28f, 100f, deepThroughTorso: true, false, 1000));
+            // 2b. Deep through-torso blade/spear skewer -> 2 packets: entry (SuppressEms on torso) + opposite exit (-ux, y, -uz)
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 28f, 100f, deepThroughTorso: true, false, 1000, isArrowOrBolt: false));
             Assert.Equal(2, tx.LastBatch.Length);
             AssertAbiV11Valid(tx.LastBatch[0]);
             AssertAbiV11Valid(tx.LastBatch[1]);
             Assert.Equal(EffectTags.PlayerDamage_Pierce, tx.LastBatch[0].effect_hash);
-            Assert.InRange(tx.LastBatch[0].spread_radius, 0.14f, 0.22f);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0, "Torso pierce must not shock arm EMS");
+            Assert.InRange(tx.LastBatch[0].spread_radius, 0.32f, 0.44f);
             Assert.Equal(EffectTags.PlayerDamage_PierceExit, tx.LastBatch[1].effect_hash);
             Assert.Equal(-0.2f, tx.LastBatch[1].entry_pos_x, 4);
             Assert.Equal(-0.98f, tx.LastBatch[1].entry_pos_z, 4);
             Assert.True((tx.LastBatch[1].flags & LH_Flags.SuppressEms) != 0);
 
-            // 3. Headshot -> 2 packets (Head + Torso collarbone), Headshot flag set
+            // 3. Headshot -> 2 packets (Head + Torso collarbone), Headshot flag set, SuppressEms (not arm!)
             var headHit = new TcsHitPoint(0f, 1.35f, 1f, LH_ZoneHint.Head, true);
             Assert.True(synth.EmitPlayerDamage(in headHit, DamageKind.Blunt, 18f, 100f, false, false, 1000));
             Assert.Equal(2, tx.LastBatch.Length);
             Assert.Equal(LH_ZoneHint.Head, tx.LastBatch[0].zone_hint);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.Headshot) != 0);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
             Assert.Equal(LH_ZoneHint.Torso, tx.LastBatch[1].zone_hint);
             Assert.True((tx.LastBatch[1].flags & LH_Flags.SuppressEms) != 0);
 
@@ -165,43 +195,53 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
             Assert.True(tx.LastBatch[0].energy <= 0.22f);
 
-            // Valid right-hand flesh hit (after wall cooldown) -> clearly weaker than incoming sword wound!
+            // Medium right-hand flesh hit (5.5 m/s < 6.8 m/s heavy EMS threshold) -> vibro-only (SuppressEms), weaker than incoming wound!
             Assert.True(synth.EmitMeleeHit(HandMask.Right, 5.5f, false, 1200));
             Assert.Single(tx.LastBatch);
             Assert.Equal(EffectTags.MeleeHit_Right, tx.LastBatch[0].effect_hash);
             Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[0].zone_hint);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0, "Normal melee swing stays vibration-only");
+            Assert.True(tx.LastBatch[0].decay_ms >= 58f, "Melee decay must allow ERM spin-up");
             float outgoingMeleeEnergy = tx.LastBatch[0].energy;
 
             var frontTorso = new TcsHitPoint(0f, 0.2f, 1f, LH_ZoneHint.Torso, false);
             Assert.True(synth.EmitPlayerDamage(in frontTorso, DamageKind.Slash, 20f, 100f, false, false, 1200));
             float incomingSlashEnergy = tx.LastBatch[0].energy;
-            Assert.True(outgoingMeleeEnergy < incomingSlashEnergy * 0.45f,
+            Assert.True(outgoingMeleeEnergy < incomingSlashEnergy * 0.55f,
                 $"Outgoing melee ({outgoingMeleeEnergy}) must be clearly gentler than incoming slash ({incomingSlashEnergy})");
 
-            // Anti-spam cooldown: 20ms later on same hand -> blocked; left hand is independent -> allowed!
+            // Anti-spam cooldown: 20ms later on same hand -> blocked; heavy left metal strike (>= 5.2 m/s) -> PreferEms!
             Assert.False(synth.EmitMeleeHit(HandMask.Right, 6.0f, false, 1220));
-            Assert.True(synth.EmitMeleeHit(HandMask.Left, 5.0f, isMetalOrArmor: true, 1220));
+            Assert.True(synth.EmitMeleeHit(HandMask.Left, 5.5f, isMetalOrArmor: true, 1220));
             Assert.Equal(EffectTags.MeleeHitMetal_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0, "Heavy metal impact should engage EMS");
             Assert.InRange(tx.LastBatch[0].base_freq_hz, 160f, 220f);
 
-            // Two-handed strike after cooldown -> 3-packet single batch (LeftArm + RightArm + Torso)
-            Assert.True(synth.EmitMeleeHit(HandMask.Both, 7.0f, false, 1400));
+            // Two-handed heavy strike (>= 6.8 m/s) -> 3-packet single batch (LeftArm EMS + RightArm EMS + Torso SuppressEms)
+            Assert.True(synth.EmitMeleeHit(HandMask.Both, 7.2f, false, 1400));
             Assert.Equal(3, tx.LastBatch.Length);
             Assert.Equal(LH_ZoneHint.ArmLeft, tx.LastBatch[0].zone_hint);
             Assert.Equal(LH_ZoneHint.ArmRight, tx.LastBatch[1].zone_hint);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+            Assert.True((tx.LastBatch[1].flags & LH_Flags.PreferEms) != 0);
             Assert.Equal(LH_ZoneHint.Torso, tx.LastBatch[2].zone_hint);
             Assert.True((tx.LastBatch[2].flags & LH_Flags.SuppressEms) != 0);
 
-            // Parry, Shield block, Dismember, Unstick, Punch, Kick
+            // Parry (PreferEms), Shield block (Arm PreferEms + Torso SuppressEms), Dismember (PreferEms), Unstick, Punch, Kick
             Assert.True(synth.EmitParryOrShieldBlock(HandMask.Right, isShield: false, 5.0f, 1500));
             Assert.Equal(EffectTags.MeleeParry_Right, tx.LastBatch[0].effect_hash);
             Assert.True((tx.LastBatch[0].flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) != 0);
 
             Assert.True(synth.EmitParryOrShieldBlock(HandMask.Left, isShield: true, 6.0f, 1500));
+            Assert.Equal(2, tx.LastBatch.Length); // Arm EMS + chest shock transfer
             Assert.Equal(EffectTags.ShieldBlock_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+            Assert.Equal(LH_ZoneHint.Torso, tx.LastBatch[1].zone_hint);
+            Assert.True((tx.LastBatch[1].flags & LH_Flags.SuppressEms) != 0);
 
             Assert.True(synth.EmitMeleeDismember(HandMask.Right, 1600));
             Assert.Equal(EffectTags.MeleeDismember_Right, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
 
             Assert.True(synth.EmitWeaponUnstick(HandMask.Left, 1600));
             Assert.Equal(EffectTags.WeaponUnstick_Left, tx.LastBatch[0].effect_hash);
@@ -210,6 +250,7 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.EmitPunchHit(isLeft: true, 4.0f, 1700));
             Assert.Single(tx.LastBatch);
             Assert.Equal(EffectTags.PunchHit_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0, "Light/medium punch stays vibro-only");
 
             Assert.True(synth.EmitKickHit(5.0f, 1700));
             Assert.Equal(EffectTags.KickHit, tx.LastBatch[0].effect_hash);
@@ -250,17 +291,26 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.TickSpellCharge(true, SpellElement.Lightning, 0.8f, isSpraying: true, 2270));
             Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
 
-            Assert.True(synth.TickSpellCharge(false, SpellElement.Generic, 0.5f, false, 2000));
-            Assert.Equal(EffectTags.SpellCharge_Generic_Right, tx.LastBatch[0].effect_hash);
+            // Player's own Gravity charge/cast/merge stay gentle and vibration-only (no double-stacked vest slam!)
+            Assert.True(synth.TickSpellCharge(false, SpellElement.Gravity, 1.0f, false, 2000));
+            Assert.Equal(EffectTags.SpellCharge_Gravity_Right, tx.LastBatch[0].effect_hash);
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(tx.LastBatch[0].energy <= 0.20f, "Gravity charge must remain gentle");
 
             Assert.True(synth.EmitSpellCast(true, SpellElement.Gravity, 0.9f));
-            Assert.Equal(2, tx.LastBatch.Length); // Arm + Shoulder wrap
+            Assert.Single(tx.LastBatch); // Single clean arm cast (no double-stacked shoulder accent!)
             Assert.Equal(EffectTags.SpellCast_Gravity_Left, tx.LastBatch[0].effect_hash);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            Assert.True(tx.LastBatch[0].energy <= 0.50f, "Gravity cast must remain comfortable");
 
-            Assert.True(synth.TickSpellMergeCharge(SpellElement.Fire, 0.7f, 2000));
+            Assert.True(synth.TickSpellMergeCharge(SpellElement.Gravity, 1.0f, 2000));
             Assert.Equal(3, tx.LastBatch.Length);
-            Assert.Equal(EffectTags.SpellMerge_Charge, tx.LastBatch[0].effect_hash);
+            Assert.True(tx.LastBatch[0].energy <= 0.22f && tx.LastBatch[2].energy <= 0.24f);
+
+            Assert.True(synth.EmitSpellMergeCast(SpellElement.Gravity));
+            Assert.Equal(3, tx.LastBatch.Length);
+            Assert.True(tx.LastBatch[0].energy <= 0.45f && tx.LastBatch[2].energy <= 0.60f);
+            Assert.True((tx.LastBatch[2].flags & LH_Flags.SuppressEms) != 0);
 
             Assert.True(synth.EmitSpellMergeCast(SpellElement.Lightning));
             Assert.Equal(3, tx.LastBatch.Length);
@@ -283,7 +333,7 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(tx.LastBatch[0].energy > tx.LastBatch[1].energy, "Upper back tension leads front chest");
             Assert.True(synth.EmitBowRelease(bowHandIsLeft: true, 0.85f));
             Assert.Equal(2, tx.LastBatch.Length);
-            Assert.True((tx.LastBatch[0].flags & LH_Flags.PreferEms) != 0);
+            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
 
             // Holsters, Grab, Heal, Focus, Land, Water, Drowning
             Assert.True(synth.EmitHolster(HolsterSlotKind.BackLeft, true, 2000));

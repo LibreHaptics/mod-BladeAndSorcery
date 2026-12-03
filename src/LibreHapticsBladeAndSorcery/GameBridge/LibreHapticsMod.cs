@@ -131,6 +131,12 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             long nowMs = GetMonotonicMs();
             bool isDead = _boundCreature.isKilled || _boundCreature.currentHealth <= 0f;
 
+            // 0. Advance active multi-step torso slash trajectories (50 ms cadence)
+            if (!isDead)
+            {
+                _synth.TickPendingPaths(nowMs);
+            }
+
             // 1. Dynamic low-HP heartbeat
             _synth.TickHeartbeat(_boundCreature.currentHealth, _boundCreature.maxHealth, isDead, nowMs);
 
@@ -680,8 +686,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (ci.ignoreDamage) return;
 
             DamageKind kind = ClassifyDamageKind(ci);
+            bool isArrow = IsArrowOrBolt(ci);
+            if (isArrow && kind != DamageKind.Fire && kind != DamageKind.Lightning)
+            {
+                kind = DamageKind.Pierce;
+            }
+
             float dmg = ci.damageStruct.damage;
-            float minDmg = (kind == DamageKind.Lightning || kind == DamageKind.Fire) ? 0.1f : 0.5f;
+            float minDmg = (kind == DamageKind.Lightning || kind == DamageKind.Fire || isArrow) ? 0.1f : 0.5f;
             if (dmg < minDmg) return;
 
             // Ignore self-ragdoll micro-scrapes (but allow elemental Lightning/Fire status damage)
@@ -719,7 +731,6 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 torsoHalfHeight);
 
             // Arrows embed in the torso and do NOT exit out the back; only true through-body sword/spear skewers emit PierceExit
-            bool isArrow = IsArrowOrBolt(ci);
             bool deepThroughTorso = kind == DamageKind.Pierce
                 && !isArrow
                 && ci.damageStruct.penetration != DamageStruct.Penetration.None
@@ -729,6 +740,21 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
             bool massiveShockwave = ci.damageStruct.pushLevel >= 3 || dmg >= 30f;
 
+            // Project real blade sweep direction onto torso tangent cylinder for moving Slash Path
+            float slashDirAz = 0f;
+            float slashDirY = 0f;
+            bool hasSlashDir = false;
+            if (kind == DamageKind.Slash && projected.ZoneHint == LH_ZoneHint.Torso)
+            {
+                TcsProjector.ProjectSlashTangent(
+                    in projected,
+                    UnityMathExtensions.ToVec3(ci.impactVelocity),
+                    playerForward,
+                    out slashDirAz,
+                    out slashDirY);
+                hasSlashDir = true;
+            }
+
             _synth.EmitPlayerDamage(
                 in projected,
                 kind,
@@ -736,7 +762,11 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 _boundCreature.maxHealth,
                 deepThroughTorso,
                 massiveShockwave,
-                GetMonotonicMs());
+                GetMonotonicMs(),
+                isArrowOrBolt: isArrow,
+                slashDirAzimuth: slashDirAz,
+                slashDirY: slashDirY,
+                hasSlashDirection: hasSlashDir);
         }
 
         private void OnPlayerKill(CollisionInstance ci, EventTime eventTime)

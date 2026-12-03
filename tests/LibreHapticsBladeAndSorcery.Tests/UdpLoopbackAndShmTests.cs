@@ -55,17 +55,18 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.Equal(LH_ZoneHint.ArmLeft, p1.zone_hint);
             Assert.Equal(LH_ZoneHint.ArmRight, p2.zone_hint);
 
-            // Also verify single-packet 64-byte directional damage over UDP
+            // Also verify single-packet 64-byte directional damage over UDP (pure left flank arrow pierce)
             var hit = new TcsHitPoint(-1f, 0.2f, 0f, LH_ZoneHint.Torso, false);
-            Assert.True(synth.EmitPlayerDamage(in hit, DamageKind.Slash, 25f, 100f, false, false, 1000));
+            Assert.True(synth.EmitPlayerDamage(in hit, DamageKind.Pierce, 14f, 100f, false, false, 1000, isArrowOrBolt: true));
 
             int dmgBytes = receiver.ReceiveFrom(rxBuf, ref remote);
             Assert.Equal(64, dmgBytes);
             var dmgPkt = LhPacketSerializer.ReadLittleEndian(rxBuf, 0);
             Assert.Equal(4u, dmgPkt.sequence_id);
-            Assert.Equal(EffectTags.PlayerDamage_Slash, dmgPkt.effect_hash);
+            Assert.Equal(EffectTags.PlayerDamage_Pierce, dmgPkt.effect_hash);
             Assert.Equal(-1f, dmgPkt.entry_pos_x, 4);
             Assert.Equal(0f, dmgPkt.entry_pos_z, 4);
+            Assert.True((dmgPkt.flags & LH_Flags.SuppressEms) != 0);
             Assert.Equal(4, transport.PacketsSent);
             Assert.Equal(0, transport.SendErrors);
         }

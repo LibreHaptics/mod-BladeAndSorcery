@@ -7,7 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>LibreHapticsBladeAndSorcery</AssemblyName>
     <RootNamespace>LibreHaptics.BladeAndSorcery</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>LibreHaptics for Blade &amp; Sorcery</Product>
     <Company>LibreHaptics</Company>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>

@@ -155,5 +155,46 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(!float.IsNaN(nan.Z) && !float.IsInfinity(nan.Z));
             Assert.Equal(LH_ZoneHint.Torso, nan.ZoneHint);
         }
+
+        [Fact]
+        public void SlashTangentProjection_And_TorsoPathStepping_PreserveDirectionAndUnitCylinder()
+        {
+            var fwd = Vec3.Forward;
+
+            // 1. Front chest horizontal left-to-right slash (+X velocity)
+            var frontCenter = new TcsHitPoint(0f, 0.10f, 1f, LH_ZoneHint.Torso, false);
+            TcsProjector.ProjectSlashTangent(in frontCenter, new Vec3(5f, 0f, 0f), fwd, out float az, out float dy);
+            Assert.InRange(az, 0.99f, 1.01f);
+            Assert.InRange(dy, -0.01f, 0.01f);
+
+            var start = TcsProjector.StepTorsoAlongSlash(in frontCenter, az, dy, -0.72f);
+            var end = TcsProjector.StepTorsoAlongSlash(in frontCenter, az, dy, +0.72f);
+            Assert.True(start.X < -0.60f && end.X > 0.60f, "Left-to-right front slash must sweep from left to right chest");
+            Assert.InRange(start.X * start.X + start.Z * start.Z, 0.999f, 1.001f);
+            Assert.InRange(end.X * end.X + end.Z * end.Z, 0.999f, 1.001f);
+
+            // 2. Diagonal top-right to bottom-left slash (-X, -Y velocity)
+            TcsProjector.ProjectSlashTangent(in frontCenter, new Vec3(-4f, -4f, 0f), fwd, out az, out dy);
+            Assert.True(az < -0.65f && dy < -0.65f);
+            var diagStart = TcsProjector.StepTorsoAlongSlash(in frontCenter, az, dy, -0.72f);
+            var diagEnd = TcsProjector.StepTorsoAlongSlash(in frontCenter, az, dy, +0.72f);
+            Assert.True(diagStart.X > 0.40f && diagStart.Y > 0.45f, "Diagonal slash starts upper-right");
+            Assert.True(diagEnd.X < -0.40f && diagEnd.Y < -0.25f, "Diagonal slash ends lower-left");
+
+            // 3. Back left-to-right slash (+X velocity on back Z = -1)
+            var backCenter = new TcsHitPoint(0f, 0f, -1f, LH_ZoneHint.Torso, false);
+            TcsProjector.ProjectSlashTangent(in backCenter, new Vec3(5f, 0f, 0f), fwd, out az, out dy);
+            var backStart = TcsProjector.StepTorsoAlongSlash(in backCenter, az, dy, -0.72f);
+            var backEnd = TcsProjector.StepTorsoAlongSlash(in backCenter, az, dy, +0.72f);
+            Assert.True(backStart.X < -0.60f && backStart.Z < -0.60f);
+            Assert.True(backEnd.X > 0.60f && backEnd.Z < -0.60f);
+
+            // 4. High vertical edge hit still spans 4 distinct rows without piling up on TorsoMaxY
+            var highHit = new TcsHitPoint(0f, 0.78f, 1f, LH_ZoneHint.Torso, false);
+            var v0 = TcsProjector.StepTorsoAlongSlash(in highHit, 0f, -1f, -0.72f);
+            var v1 = TcsProjector.StepTorsoAlongSlash(in highHit, 0f, -1f, -0.24f);
+            var v3 = TcsProjector.StepTorsoAlongSlash(in highHit, 0f, -1f, +0.72f);
+            Assert.True(v0.Y > v1.Y + 0.35f && v1.Y > v3.Y + 0.70f, "Vertical slash must span distinct rows even near collar");
+        }
     }
 }
