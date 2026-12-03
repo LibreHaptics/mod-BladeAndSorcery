@@ -22,8 +22,8 @@ Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** s
 #### Option A — 1-Click via LibreHaptics Player Lite (Recommended)
 1. Open **LibreHaptics Player Lite** on your Meta Quest and refresh the GitHub game catalog.
 2. Select **Blade & Sorcery (Nomad / PCVR)** and tap **Install**.
-3. When prompted by Android Storage Access Framework (SAF), grant access to:
-   `/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods`
+3. When prompted by Android Storage Access Framework (SAF), tap **Use this folder** on:
+   `/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files` *(or `.../files/Mods` — Player Lite creates `Mods/LibreHaptics/` automatically)*.
 4. Connect your haptic vest/arms in Player Lite and launch **Blade & Sorcery: Nomad**.
 
 #### Option B — Manual Installation (ADB / SideQuest / File Manager)

@@ -27,14 +27,14 @@
           {
             "type": "version_file",
             "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "LibreHaptics",
+            "safRelativeSubPath": "Mods/LibreHaptics",
             "fileName": "manifest.json",
             "jsonProperty": "ModVersion"
           },
           {
             "type": "file",
             "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "LibreHaptics",
+            "safRelativeSubPath": "Mods/LibreHaptics",
             "fileName": "LibreHapticsBladeAndSorcery.dll"
           }
         ]
@@ -46,6 +46,7 @@
             "fileName": "LibreHaptics-BladeAndSorcery-1.0.0.zip",
             "assetPattern": "LibreHaptics-BladeAndSorcery-*.zip",
             "targetPath": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods",
+            "safRelativeSubPath": "Mods",
             "requiresSaf": true,
             "writeVersionMarker": true,
             "downloadUrl": "",
@@ -60,12 +61,12 @@
         "deleteFiles": [
           {
             "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "LibreHaptics",
+            "safRelativeSubPath": "Mods/LibreHaptics",
             "fileName": "manifest.json"
           },
           {
             "path": "/sdcard/Android/data/com.Warpfrog.BladeAndSorcery/files/Mods/LibreHaptics",
-            "safRelativeSubPath": "LibreHaptics",
+            "safRelativeSubPath": "Mods/LibreHaptics",
             "fileName": "LibreHapticsBladeAndSorcery.dll"
           }
         ],
