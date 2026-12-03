@@ -59,6 +59,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         private const long ParryCooldownMs = 70L;
         private const long DamageCooldownMs = 45L;
         private const long LightningDamageCooldownMs = 90L;
+        private const long GravityDamageCooldownMs = 280L;
         private const long DismemberCooldownMs = 110L;
         private const long UnstickCooldownMs = 95L;
         private const long KickCooldownMs = 130L;
@@ -190,7 +191,9 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
             int kindIdx = (int)kind;
             if (kindIdx < 0 || kindIdx >= _lastDamageByKindMs.Length) kindIdx = 0;
-            long dmgCooldown = kind == DamageKind.Lightning ? LightningDamageCooldownMs : DamageCooldownMs;
+            long dmgCooldown = kind == DamageKind.Lightning
+                ? LightningDamageCooldownMs
+                : (kind == DamageKind.Gravity ? GravityDamageCooldownMs : DamageCooldownMs);
             if (nowMs - _lastDamageByKindMs[kindIdx] < dmgCooldown)
             {
                 return false;
@@ -292,16 +295,20 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
 
                 case DamageKind.Gravity:
                 default:
-                    baseFlags = LH_Flags.SuppressEms;
-                    spread = Lerp(1.25f, 1.80f, dmgNorm);
-                    energy = Lerp(0.65f, 1.50f, dmgNorm);
-                    sharpness = 0.55f;
-                    baseFreq = Lerp(32f, 52f, dmgNorm);
-                    freqGlide = -14f;
-                    decayMs = Lerp(160f, 280f, dmgNorm);
+                {
+                    // Gravity pushes often deal 0 HP damage (knockback/shockwave), so give a weighty bass floor
+                    float gravNorm = Clamp(damageAmount / 25f, 0.55f, 1.0f);
+                    baseFlags = LH_Flags.BypassLimiter | LH_Flags.SuppressEms;
+                    spread = Lerp(1.25f, 1.80f, gravNorm);
+                    energy = Lerp(0.95f, 1.65f, gravNorm);
+                    sharpness = 0.52f;
+                    baseFreq = Lerp(34f, 52f, gravNorm);
+                    freqGlide = -16f;
+                    decayMs = Lerp(200f, 340f, gravNorm);
                     wave = LH_WaveShape.Sine;
                     hash = EffectTags.PlayerDamage_Gravity;
                     break;
+                }
             }
 
             if (hit.IsHeadshot || hit.ZoneHint == LH_ZoneHint.Head)

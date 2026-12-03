@@ -75,8 +75,15 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.Equal(0f, p.entry_pos_z, 4);
             Assert.True((p.flags & (LH_Flags.PreferEms | LH_Flags.ActiveBraking)) == (LH_Flags.PreferEms | LH_Flags.ActiveBraking));
 
-            // 2. Deep through-torso Pierce -> 2 packets: entry + opposite exit (-ux, y, -uz)
+            // 2a. Embedded arrow Pierce (deepThroughTorso = false) -> ONLY 1 entry packet, NO exit pulse on back!
             var frontHit = new TcsHitPoint(0.2f, 0.3f, 0.98f, LH_ZoneHint.Torso, false);
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 16f, 100f, deepThroughTorso: false, false, 900));
+            Assert.Single(tx.LastBatch);
+            AssertAbiV11Valid(tx.LastBatch[0]);
+            Assert.Equal(EffectTags.PlayerDamage_Pierce, tx.LastBatch[0].effect_hash);
+            Assert.InRange(tx.LastBatch[0].spread_radius, 0.14f, 0.22f);
+
+            // 2b. Deep through-torso blade/spear skewer -> 2 packets: entry + opposite exit (-ux, y, -uz)
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Pierce, 28f, 100f, deepThroughTorso: true, false, 1000));
             Assert.Equal(2, tx.LastBatch.Length);
             AssertAbiV11Valid(tx.LastBatch[0]);
@@ -118,9 +125,13 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Fire, 10f, 100f, false, false, 1300));
             Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
 
-            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, false, 1300));
-            Assert.True((tx.LastBatch[0].flags & LH_Flags.SuppressEms) != 0);
+            // Gravity Push (BypassLimiter | SuppressEms, wide spread 1.25..1.80, weighty floor & 280 ms dedup cooldown)
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1300));
+            Assert.True((tx.LastBatch[0].flags & (LH_Flags.BypassLimiter | LH_Flags.SuppressEms)) == (LH_Flags.BypassLimiter | LH_Flags.SuppressEms));
             Assert.InRange(tx.LastBatch[0].spread_radius, 1.25f, 1.80f);
+            Assert.True(tx.LastBatch[0].energy >= 0.95f);
+            Assert.False(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1450)); // Deduped within 280 ms!
+            Assert.True(synth.EmitPlayerDamage(in frontHit, DamageKind.Gravity, 22f, 100f, false, true, 1600));
 
             // 6. PlayerDeath -> omnidirectional (0,0,0), spread 1.40, BypassLimiter | SuppressEms
             Assert.True(synth.EmitPlayerDeath());

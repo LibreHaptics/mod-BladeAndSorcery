@@ -5,6 +5,7 @@ using LibreHaptics.BladeAndSorcery.Protocol;
 using LibreHaptics.BladeAndSorcery.Spatial;
 using LibreHaptics.BladeAndSorcery.Synthesis;
 using ThunderRoad;
+using ThunderRoad.Skill.Spell;
 using ThunderRoad.Skill.SpellPower;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
@@ -46,6 +47,10 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         // Track currently player-held items to cleanly detach CollisionHandler & Damager handlers
         private readonly List<Item> _boundHeldItems = new List<Item>(4);
 
+        // Track spawned NPC mages & their Gravity spells so zero-damage Gravity pushes still trigger 3D shockwaves
+        private readonly List<Mana> _boundNpcManas = new List<Mana>(16);
+        private readonly List<SpellCastGravity> _boundNpcGravitySpells = new List<SpellCastGravity>(16);
+
         // Continuous state tracking (zero GC allocations per frame)
         private BowString _activeBowString;
         private float _lastBowPullRatio;
@@ -53,6 +58,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private bool _wasInSlowMo;
         private bool _wasElectrocuted;
         private long _lastElectrocuteStatusPulseMs = -10000L;
+        private bool _wasFloating;
+        private float _lastSeenGravityPushTime = -1f;
         private bool _isAirborne;
         private long _airborneStartMs;
         private float _prevImbueEnergyLeft;
@@ -130,7 +137,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             // 2. Underwater resistance / drowning pulse
             _synth.TickUnderwater(_boundCreature.eyesUnderwater, isDead, nowMs);
 
-            // 2b. Active Electrocute status safeguard (guarantees unmistakable electric jolts even if damage ticks are tiny/periodic)
+            // 2b. Active Electrocute & Gravity Push / Floating detection (zero-HP-damage elemental shocks)
             if (!isDead)
             {
                 bool electrocuted = _boundCreature.HasStatus("Electrocute");
@@ -141,10 +148,36 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                     _synth.EmitPlayerDamage(in shockPoint, DamageKind.Lightning, 12f, _boundCreature.maxHealth, false, false, nowMs);
                 }
                 _wasElectrocuted = electrocuted;
+
+                // Gravity Push variable check (written by SpellCastGravity / Staff Slam / Golem Gravity Push)
+                if (_boundCreature.TryGetVariable(SpellCastGravity.LastPushTimeVariable, out float gravPushTime)
+                    && gravPushTime > _lastSeenGravityPushTime + 0.01f)
+                {
+                    _lastSeenGravityPushTime = gravPushTime;
+                    if (_boundCreature.TryGetVariable(SpellCastGravity.LastPushDirection, out Vector3 pushDir) && pushDir.sqrMagnitude > 1e-4f)
+                    {
+                        EmitDirectionalGravityPush(-pushDir, 22f, nowMs);
+                    }
+                    else
+                    {
+                        var centerHit = new TcsHitPoint(0f, 0.10f, 0.0f, LH_ZoneHint.Torso, false);
+                        _synth.EmitPlayerDamage(in centerHit, DamageKind.Gravity, 22f, _boundCreature.maxHealth, false, false, nowMs);
+                    }
+                }
+
+                // Gravity Floating status rising edge (e.g. Gravity Merge Bubble / Gravity push status)
+                bool floating = _boundCreature.HasStatus("Floating");
+                if (floating && !_wasFloating)
+                {
+                    var centerHit = new TcsHitPoint(0f, 0.10f, 0.0f, LH_ZoneHint.Torso, false);
+                    _synth.EmitPlayerDamage(in centerHit, DamageKind.Gravity, 20f, _boundCreature.maxHealth, false, false, nowMs);
+                }
+                _wasFloating = floating;
             }
             else
             {
                 _wasElectrocuted = false;
+                _wasFloating = false;
             }
 
             // 3. Track actual airborne state so wall bumps / steps never fake-trigger LandImpact
@@ -279,6 +312,9 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             EventManager.onUnpossess += OnUnpossess;
             EventManager.onLevelLoad += OnLevelLoad;
             EventManager.onLevelUnload += OnLevelUnload;
+            EventManager.onCreatureSpawn += OnNpcCreatureSpawn;
+            EventManager.onCreatureDespawn += OnNpcCreatureDespawn;
+            EventManager.OnSpellUsed += OnAnySpellUsed;
             EventManager.onCreatureAttackParry += OnCreatureAttackParry;
             EventManager.onDeflect += OnDeflect;
             EventManager.onRagdollSliced += OnRagdollSliced;
@@ -303,6 +339,9 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             EventManager.onUnpossess -= OnUnpossess;
             EventManager.onLevelLoad -= OnLevelLoad;
             EventManager.onLevelUnload -= OnLevelUnload;
+            EventManager.onCreatureSpawn -= OnNpcCreatureSpawn;
+            EventManager.onCreatureDespawn -= OnNpcCreatureDespawn;
+            EventManager.OnSpellUsed -= OnAnySpellUsed;
             EventManager.onCreatureAttackParry -= OnCreatureAttackParry;
             EventManager.onDeflect -= OnDeflect;
             EventManager.onRagdollSliced -= OnRagdollSliced;
@@ -397,14 +436,30 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 _boundFootRightCollision = creature.footRight.collisionHandler;
                 _boundFootRightCollision.OnCollisionStartEvent += OnPlayerFootCollision;
             }
+
+            // Initialize LastPushTime baseline so an existing timestamp doesn't trigger spuriously on bind
+            if (creature.TryGetVariable(SpellCastGravity.LastPushTimeVariable, out float existingPushTime))
+            {
+                _lastSeenGravityPushTime = existingPushTime;
+            }
+            else
+            {
+                _lastSeenGravityPushTime = -1f;
+            }
+
+            // Bind any already-active NPC mages for direct Gravity Push detection
+            BindAllActiveNpcMages();
         }
 
         private void UnbindPlayerCreature()
         {
             UnbindAllHeldItems();
+            UnbindAllNpcMages();
             _activeBowString = null;
             _lastBowPullRatio = 0f;
             _wasElectrocuted = false;
+            _wasFloating = false;
+            _lastSeenGravityPushTime = -1f;
             _isAirborne = false;
             _prevImbueItemLeft = null;
             _prevImbueItemRight = null;
@@ -663,11 +718,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 bodyPart,
                 torsoHalfHeight);
 
+            // Arrows embed in the torso and do NOT exit out the back; only true through-body sword/spear skewers emit PierceExit
+            bool isArrow = IsArrowOrBolt(ci);
             bool deepThroughTorso = kind == DamageKind.Pierce
+                && !isArrow
                 && ci.damageStruct.penetration != DamageStruct.Penetration.None
-                && (ci.damageStruct.penetrationDeepReached
-                    || ci.damageStruct.exitOnMaxDepth
-                    || ci.damageStruct.penetrationDepth >= 0.14f);
+                && (ci.damageStruct.penetration == DamageStruct.Penetration.Skewer
+                    || (ci.damageStruct.exitOnMaxDepth && ci.damageStruct.penetrationDeepReached)
+                    || ci.damageStruct.penetrationDepthReached >= 0.28f);
 
             bool massiveShockwave = ci.damageStruct.pushLevel >= 3 || dmg >= 30f;
 
@@ -1139,6 +1197,272 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (_synth == null || _boundCreature == null) return;
             float speed = _boundLocomotion != null ? _boundLocomotion.velocity.magnitude : 3.0f;
             _synth.EmitWaterSplash(speed, GetMonotonicMs());
+        }
+
+        // ====================================================================
+        // NPC Gravity Push Detection (Zero-HP Knockback Shockwaves)
+        // ====================================================================
+
+        private void BindAllActiveNpcMages()
+        {
+            if (Creature.allActive == null) return;
+            for (int i = 0; i < Creature.allActive.Count; i++)
+            {
+                Creature c = Creature.allActive[i];
+                if (c != null && !c.isPlayer && c != _boundCreature)
+                {
+                    BindNpcMage(c);
+                }
+            }
+        }
+
+        private void BindNpcMage(Creature npc)
+        {
+            if (npc == null || npc.isPlayer || npc == _boundCreature || npc.mana == null) return;
+
+            Mana mana = npc.mana;
+            bool alreadyBound = false;
+            for (int i = 0; i < _boundNpcManas.Count; i++)
+            {
+                if (_boundNpcManas[i] == mana)
+                {
+                    alreadyBound = true;
+                    break;
+                }
+            }
+
+            if (!alreadyBound)
+            {
+                mana.OnSpellLoadEvent += OnNpcSpellLoad;
+                mana.OnSpellUnloadEvent += OnNpcSpellUnload;
+                _boundNpcManas.Add(mana);
+            }
+
+            BindNpcGravitySpell(mana.casterLeft?.spellInstance as SpellCastGravity);
+            BindNpcGravitySpell(mana.casterRight?.spellInstance as SpellCastGravity);
+        }
+
+        private void UnbindNpcMage(Creature npc)
+        {
+            if (npc?.mana == null) return;
+            Mana mana = npc.mana;
+
+            UnbindNpcGravitySpell(mana.casterLeft?.spellInstance as SpellCastGravity);
+            UnbindNpcGravitySpell(mana.casterRight?.spellInstance as SpellCastGravity);
+
+            mana.OnSpellLoadEvent -= OnNpcSpellLoad;
+            mana.OnSpellUnloadEvent -= OnNpcSpellUnload;
+            _boundNpcManas.Remove(mana);
+        }
+
+        private void BindNpcGravitySpell(SpellCastGravity grav)
+        {
+            if (grav == null) return;
+            if (grav.spellCaster?.mana?.creature == _boundCreature) return;
+
+            for (int i = 0; i < _boundNpcGravitySpells.Count; i++)
+            {
+                if (_boundNpcGravitySpells[i] == grav) return;
+            }
+
+            grav.OnPushEvent += OnNpcGravityPush;
+            grav.OnPostPushEvent += OnNpcGravityPostPush;
+            _boundNpcGravitySpells.Add(grav);
+        }
+
+        private void UnbindNpcGravitySpell(SpellCastGravity grav)
+        {
+            if (grav == null) return;
+            grav.OnPushEvent -= OnNpcGravityPush;
+            grav.OnPostPushEvent -= OnNpcGravityPostPush;
+            _boundNpcGravitySpells.Remove(grav);
+        }
+
+        private void UnbindAllNpcMages()
+        {
+            for (int i = _boundNpcGravitySpells.Count - 1; i >= 0; i--)
+            {
+                SpellCastGravity grav = _boundNpcGravitySpells[i];
+                if (grav != null)
+                {
+                    grav.OnPushEvent -= OnNpcGravityPush;
+                    grav.OnPostPushEvent -= OnNpcGravityPostPush;
+                }
+            }
+            _boundNpcGravitySpells.Clear();
+
+            for (int i = _boundNpcManas.Count - 1; i >= 0; i--)
+            {
+                Mana mana = _boundNpcManas[i];
+                if (mana != null)
+                {
+                    mana.OnSpellLoadEvent -= OnNpcSpellLoad;
+                    mana.OnSpellUnloadEvent -= OnNpcSpellUnload;
+                }
+            }
+            _boundNpcManas.Clear();
+        }
+
+        private void OnNpcCreatureSpawn(Creature creature)
+        {
+            if (creature != null && !creature.isPlayer && creature != _boundCreature)
+            {
+                BindNpcMage(creature);
+            }
+        }
+
+        private void OnNpcCreatureDespawn(Creature creature, EventTime eventTime)
+        {
+            if (eventTime == EventTime.OnStart && creature != null && !creature.isPlayer)
+            {
+                UnbindNpcMage(creature);
+            }
+        }
+
+        private void OnNpcSpellLoad(SpellData spellInstance, SpellCaster caster)
+        {
+            if (caster?.mana?.creature == _boundCreature) return;
+            if (spellInstance is SpellCastGravity grav)
+            {
+                BindNpcGravitySpell(grav);
+            }
+        }
+
+        private void OnNpcSpellUnload(SpellData spellInstance, SpellCaster caster)
+        {
+            if (spellInstance is SpellCastGravity grav)
+            {
+                UnbindNpcGravitySpell(grav);
+            }
+        }
+
+        private void OnAnySpellUsed(string spellId, Creature creature, Side side)
+        {
+            if (creature == null || creature.isPlayer || creature == _boundCreature) return;
+            if (BasHapticSynthesizer.ClassifySpellElement(spellId) == SpellElement.Gravity)
+            {
+                BindNpcMage(creature);
+            }
+        }
+
+        private void OnNpcGravityPush(SpellCastGravity spell, Vector3 pushVector, Collider[] colliders, int collidersCount)
+        {
+            if (_synth == null || _boundCreature == null || spell == null) return;
+            if (spell.spellCaster?.mana?.creature == _boundCreature) return;
+
+            bool hitPlayer = false;
+            Collider playerCapsule = Player.local?.locomotion?.capsuleCollider;
+
+            if (colliders != null && collidersCount > 0)
+            {
+                int limit = collidersCount < colliders.Length ? collidersCount : colliders.Length;
+                for (int i = 0; i < limit; i++)
+                {
+                    Collider col = colliders[i];
+                    if (col == null) continue;
+                    if (playerCapsule != null && col == playerCapsule)
+                    {
+                        hitPlayer = true;
+                        break;
+                    }
+                    if (_boundCreature.ragdoll != null && _boundCreature.ragdoll.rootPart != null
+                        && col.transform.IsChildOf(_boundCreature.transform))
+                    {
+                        hitPlayer = true;
+                        break;
+                    }
+                }
+            }
+
+            // Spatial cone fallback in case Player locomotion collider wasn't in the Physics.OverlapSphere mask
+            if (!hitPlayer && spell.spellCaster != null && spell.spellCaster.magicSource != null)
+            {
+                Vector3 origin = spell.spellCaster.magicSource.position;
+                Vector3 playerPos = _boundCreature.Center;
+                Vector3 toPlayer = playerPos - origin;
+                float radius = spell.halfSphereRadius > 0.5f ? spell.halfSphereRadius + 1.5f : 5.5f;
+                if (toPlayer.sqrMagnitude <= radius * radius && pushVector.sqrMagnitude > 1e-4f)
+                {
+                    float dot = Vector3.Dot(toPlayer.normalized, pushVector.normalized);
+                    if (dot > 0.25f)
+                    {
+                        hitPlayer = true;
+                    }
+                }
+            }
+
+            if (hitPlayer)
+            {
+                Vector3 incomingFrom = pushVector.sqrMagnitude > 1e-4f
+                    ? -pushVector
+                    : ((spell.spellCaster?.magicSource != null ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
+                EmitDirectionalGravityPush(incomingFrom, 22f, GetMonotonicMs());
+            }
+        }
+
+        private void OnNpcGravityPostPush(SpellCastGravity spell, Vector3 pushVector, HashSet<Item> items, HashSet<Creature> creatures)
+        {
+            if (_synth == null || _boundCreature == null || spell == null) return;
+            if (spell.spellCaster?.mana?.creature == _boundCreature) return;
+            if (creatures == null || !creatures.Contains(_boundCreature)) return;
+
+            Vector3 incomingFrom = pushVector.sqrMagnitude > 1e-4f
+                ? -pushVector
+                : ((spell.spellCaster?.magicSource != null ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
+            EmitDirectionalGravityPush(incomingFrom, 24f, GetMonotonicMs());
+        }
+
+        private void EmitDirectionalGravityPush(Vector3 worldIncomingDelta, float equivalentDamage, long nowMs)
+        {
+            if (_synth == null || _boundCreature == null) return;
+
+            UnityMathExtensions.GetPlayerTorsoFrame(_boundCreature, out _, out Vec3 playerForward, out float torsoHalfHeight);
+            TcsHitPoint hit = TcsProjector.ProjectHit(
+                UnityMathExtensions.ToVec3(worldIncomingDelta),
+                playerForward,
+                BodyPartKind.Torso,
+                torsoHalfHeight);
+
+            _synth.EmitPlayerDamage(
+                in hit,
+                DamageKind.Gravity,
+                equivalentDamage,
+                _boundCreature.maxHealth,
+                deepThroughTorso: false,
+                isMassiveShockwave: true,
+                nowMs);
+        }
+
+        private static bool IsArrowOrBolt(CollisionInstance ci)
+        {
+            if (ci == null) return false;
+
+            Item srcItem = ci.sourceColliderGroup?.collisionHandler?.item;
+            if (srcItem != null)
+            {
+                if (ContainsArrowOrBolt(srcItem.itemId)) return true;
+                if (srcItem.data != null)
+                {
+                    if (ContainsArrowOrBolt(srcItem.data.category) || ContainsArrowOrBolt(srcItem.data.slot))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (ci.sourceColliderGroup != null && ContainsArrowOrBolt(ci.sourceColliderGroup.name))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsArrowOrBolt(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            return text.IndexOf("Arrow", StringComparison.OrdinalIgnoreCase) >= 0
+                || text.IndexOf("Bolt", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         // ====================================================================
