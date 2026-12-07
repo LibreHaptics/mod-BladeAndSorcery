@@ -39,6 +39,16 @@
       }
     },
     "pcvr": {
+      "steamAppId": 629730,
+      "steamFolderName": "Blade & Sorcery",
+      "executableNames": [
+        "BladeAndSorcery.exe"
+      ],
+      "protonSupport": "proton",
+      "installPathHints": [
+        "steamapps/common/Blade & Sorcery"
+      ],
+      "releaseUrl": "https://github.com/LibreHaptics/mod-BladeAndSorcery/releases",
       "detection": {
         "matchMode": "all",
         "versionSource": "version_file",
