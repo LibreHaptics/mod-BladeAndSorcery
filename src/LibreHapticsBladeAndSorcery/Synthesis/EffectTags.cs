@@ -8,6 +8,8 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
     /// </summary>
     public static class EffectTags
     {
+        public const string GameId = "mod-BladeAndSorcery";
+
         // 1. Anatomical 3D Player Damage & Death
         public const string PlayerDamage_Slash_Name = "PlayerDamage_Slash";
         public const string PlayerDamage_Pierce_Name = "PlayerDamage_Pierce";
@@ -36,6 +38,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         public const string MeleeParry_Right_Name = "MeleeParry_Right";
         public const string ShieldBlock_Left_Name = "ShieldBlock_Left";
         public const string ShieldBlock_Right_Name = "ShieldBlock_Right";
+        public const string ShieldBlock_TwoHand_Name = "ShieldBlock_TwoHand";
 
         // 3. Archery
         public const string BowDraw_Name = "BowDraw";
@@ -118,6 +121,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
         public static readonly uint MeleeParry_Right = LhFnv1a.Compute(MeleeParry_Right_Name);
         public static readonly uint ShieldBlock_Left = LhFnv1a.Compute(ShieldBlock_Left_Name);
         public static readonly uint ShieldBlock_Right = LhFnv1a.Compute(ShieldBlock_Right_Name);
+        public static readonly uint ShieldBlock_TwoHand = LhFnv1a.Compute(ShieldBlock_TwoHand_Name);
 
         public static readonly uint BowDraw = LhFnv1a.Compute(BowDraw_Name);
         public static readonly uint BowRelease = LhFnv1a.Compute(BowRelease_Name);
@@ -199,6 +203,7 @@ namespace LibreHaptics.BladeAndSorcery.Synthesis
             MeleeParry_Right_Name,
             ShieldBlock_Left_Name,
             ShieldBlock_Right_Name,
+            ShieldBlock_TwoHand_Name,
             BowDraw_Name,
             BowRelease_Name,
             SpellCharge_Fire_Left_Name,

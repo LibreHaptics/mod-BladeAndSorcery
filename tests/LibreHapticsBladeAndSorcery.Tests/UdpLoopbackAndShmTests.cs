@@ -177,5 +177,111 @@ namespace LibreHaptics.BladeAndSorcery.Tests
             Assert.Equal(64, rxB.ReceiveFrom(buf, ref ep));
             Assert.Equal(2u, LhPacketSerializer.ReadLittleEndian(buf, 0).sequence_id);
         }
+
+        [Fact]
+        public void SendBatch_DoesNotCorruptPacket0_OnShmFallbackOrShmReconnect()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_reentrant_{Guid.NewGuid():N}.bin");
+            using var rx = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            rx.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            rx.ReceiveTimeout = 1000;
+            int port = ((IPEndPoint)rx.LocalEndPoint).Port;
+
+            try
+            {
+                // Phase 1: Start in SHM mode, invalidate magic, then SendBatch -> must emit SetActiveGame + intact 2-packet batch on UDP
+                byte[] shmInit = new byte[LH_IpcConstants.TotalShmBytes];
+                BitConverter.GetBytes(LH_IpcConstants.ProtocolVersion).CopyTo(shmInit, 0x00);
+                BitConverter.GetBytes(LH_IpcConstants.MagicSignature).CopyTo(shmInit, 0x04);
+                BitConverter.GetBytes((uint)LH_IpcConstants.DefaultRingCapacity).CopyTo(shmInit, 0x10);
+                File.WriteAllBytes(tmpPath, shmInit);
+
+                using (var transport = new LhUdpShmTransport(
+                    udpHost: "127.0.0.1",
+                    udpPort: port,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: tmpPath))
+                {
+                    Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+                    Assert.True(transport.SendSetActiveGame(EffectTags.GameId));
+
+                    // Invalidate SHM magic so next SendBatch triggers SHM -> UDP fallback + re-announce inside SendBatch
+                    using (var fs = new FileStream(tmpPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                    {
+                        fs.Seek(0x04, SeekOrigin.Begin);
+                        fs.Write(new byte[4], 0, 4);
+                        fs.Flush(flushToDisk: false);
+                    }
+
+                    var batch = new[]
+                    {
+                        LH_EventPacket.CreateParametric(
+                            LH_BusID.CriticalImpact, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                            0f, 0.4f, 0.9f, 0.5f, 0.77f, 0.8f, 140f, -20f, 95f, LH_WaveShape.Impulse, EffectTags.PlayerDamage_Slash),
+                        LH_EventPacket.CreateParametric(
+                            LH_BusID.WeaponRecoil, LH_ZoneHint.ArmRight, LH_Flags.PreferEms,
+                            1.4f, 0.35f, 0.25f, 0.25f, 0.55f, 0.9f, 180f, -30f, 75f, LH_WaveShape.Triangle, EffectTags.MeleeHit_Right)
+                    };
+
+                    Assert.True(transport.SendBatch(batch, 2));
+                    Assert.Equal(LhTransportKind.Udp, transport.ActiveTransport);
+
+                    byte[] rxBuf = new byte[512];
+                    EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+
+                    int len1 = rx.ReceiveFrom(rxBuf, ref ep);
+                    Assert.Equal(64, len1);
+                    Assert.Equal((byte)LH_PayloadType.Control, rxBuf[0x0D]);
+                    Assert.Equal((byte)LH_ControlOp.SetActiveGame, rxBuf[0x24]);
+
+                    int len2 = rx.ReceiveFrom(rxBuf, ref ep);
+                    Assert.Equal(128, len2);
+                    var p0 = LhPacketSerializer.ReadLittleEndian(rxBuf, 0);
+                    var p1 = LhPacketSerializer.ReadLittleEndian(rxBuf, 64);
+                    Assert.Equal(LH_PayloadType.Parametric, p0.payload_type);
+                    Assert.Equal(EffectTags.PlayerDamage_Slash, p0.effect_hash);
+                    Assert.Equal(0.77f, p0.energy, 3);
+                    Assert.Equal(EffectTags.MeleeHit_Right, p1.effect_hash);
+                    Assert.Equal(0.55f, p1.energy, 3);
+                }
+
+                // Phase 2: Start in UDP mode, restore valid SHM after retry interval, then call Send(in pkt) -> _singlePacketSlot[0] must not be corrupted
+                File.Delete(tmpPath);
+                using (var transport = new LhUdpShmTransport(
+                    udpHost: "127.0.0.1",
+                    udpPort: port,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: tmpPath))
+                {
+                    Assert.Equal(LhTransportKind.Udp, transport.ActiveTransport);
+                    Assert.True(transport.SendSetActiveGame(EffectTags.GameId));
+
+                    System.Threading.Thread.Sleep(3050);
+                    File.WriteAllBytes(tmpPath, shmInit);
+
+                    var pkt = LH_EventPacket.CreateParametric(
+                        LH_BusID.WeaponRecoil, LH_ZoneHint.ArmLeft, LH_Flags.PreferEms,
+                        -1.4f, 0.35f, 0.25f, 0.25f, 0.88f, 0.9f, 160f, -25f, 80f, LH_WaveShape.Impulse, EffectTags.MeleeHit_Left);
+                    Assert.True(transport.Send(in pkt));
+                    Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+                }
+
+                byte[] afterShm = File.ReadAllBytes(tmpPath);
+                uint ringHead = BitConverter.ToUInt32(afterShm, 0x08);
+                Assert.Equal(2u, ringHead);
+                var slot0 = LhPacketSerializer.ReadLittleEndian(afterShm, LH_IpcConstants.RingOffsetBytes);
+                var slot1 = LhPacketSerializer.ReadLittleEndian(afterShm, LH_IpcConstants.RingOffsetBytes + 64);
+                Assert.Equal(LH_PayloadType.Control, slot0.payload_type);
+                Assert.Equal(LH_PayloadType.Parametric, slot1.payload_type);
+                Assert.Equal(EffectTags.MeleeHit_Left, slot1.effect_hash);
+                Assert.Equal(0.88f, slot1.energy, 3);
+            }
+            finally
+            {
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+        }
     }
 }

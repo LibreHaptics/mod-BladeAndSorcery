@@ -36,16 +36,39 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             WriteSingleLE(buffer, offset + 0x18, packet.entry_pos_y);
             WriteSingleLE(buffer, offset + 0x1C, packet.entry_pos_z);
             WriteSingleLE(buffer, offset + 0x20, packet.spread_radius);
-            WriteSingleLE(buffer, offset + 0x24, packet.energy);
-            WriteSingleLE(buffer, offset + 0x28, packet.attack_sharpness);
-            WriteSingleLE(buffer, offset + 0x2C, packet.base_freq_hz);
-            WriteSingleLE(buffer, offset + 0x30, packet.freq_glide_hz);
-            WriteSingleLE(buffer, offset + 0x34, packet.decay_ms);
-            buffer[offset + 0x38] = (byte)packet.wave_shape;
-            buffer[offset + 0x39] = 0;
-            buffer[offset + 0x3A] = 0;
-            buffer[offset + 0x3B] = 0;
-            WriteUInt32LE(buffer, offset + 0x3C, packet.effect_hash);
+
+            if (packet.payload_type == LH_PayloadType.Control)
+            {
+                WriteUInt32LE(buffer, offset + 0x24, packet.control_raw_24);
+                WriteUInt64LE(buffer, offset + 0x28, packet.control_raw_28);
+                WriteUInt64LE(buffer, offset + 0x30, packet.control_raw_30);
+                WriteUInt32LE(buffer, offset + 0x38, packet.control_raw_38);
+                WriteUInt32LE(buffer, offset + 0x3C, packet.control_stop_hash);
+            }
+            else if ((packet.flags & LH_Flags.Penetration) != 0)
+            {
+                WriteSingleLE(buffer, offset + 0x24, packet.exit_dir_x);
+                WriteSingleLE(buffer, offset + 0x28, packet.exit_dir_y);
+                WriteSingleLE(buffer, offset + 0x2C, packet.exit_dir_z);
+                WriteSingleLE(buffer, offset + 0x30, packet.penetration_depth);
+                WriteSingleLE(buffer, offset + 0x34, packet.exit_energy);
+                // C.2 Trajectory requires bytes 0x38..0x3F strictly zeroed
+                WriteUInt32LE(buffer, offset + 0x38, 0u);
+                WriteUInt32LE(buffer, offset + 0x3C, 0u);
+            }
+            else
+            {
+                WriteSingleLE(buffer, offset + 0x24, packet.energy);
+                WriteSingleLE(buffer, offset + 0x28, packet.attack_sharpness);
+                WriteSingleLE(buffer, offset + 0x2C, packet.base_freq_hz);
+                WriteSingleLE(buffer, offset + 0x30, packet.freq_glide_hz);
+                WriteSingleLE(buffer, offset + 0x34, packet.decay_ms);
+                buffer[offset + 0x38] = (byte)packet.wave_shape;
+                buffer[offset + 0x39] = 0;
+                buffer[offset + 0x3A] = 0;
+                buffer[offset + 0x3B] = 0;
+                WriteUInt32LE(buffer, offset + 0x3C, packet.effect_hash);
+            }
         }
 
         public static LH_EventPacket ReadLittleEndian(byte[] buffer, int offset)
@@ -56,7 +79,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 throw new ArgumentOutOfRangeException(nameof(offset), "Buffer must have at least 64 bytes remaining.");
             }
 
-            return new LH_EventPacket
+            var pkt = new LH_EventPacket
             {
                 target_display_time_ns = ReadUInt64LE(buffer, offset + 0x00),
                 sequence_id = ReadUInt32LE(buffer, offset + 0x08),
@@ -69,18 +92,63 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 entry_pos_x = ReadSingleLE(buffer, offset + 0x14),
                 entry_pos_y = ReadSingleLE(buffer, offset + 0x18),
                 entry_pos_z = ReadSingleLE(buffer, offset + 0x1C),
-                spread_radius = ReadSingleLE(buffer, offset + 0x20),
-                energy = ReadSingleLE(buffer, offset + 0x24),
-                attack_sharpness = ReadSingleLE(buffer, offset + 0x28),
-                base_freq_hz = ReadSingleLE(buffer, offset + 0x2C),
-                freq_glide_hz = ReadSingleLE(buffer, offset + 0x30),
-                decay_ms = ReadSingleLE(buffer, offset + 0x34),
-                wave_shape = (LH_WaveShape)buffer[offset + 0x38],
-                reserved_0 = buffer[offset + 0x39],
-                reserved_1 = buffer[offset + 0x3A],
-                reserved_2 = buffer[offset + 0x3B],
-                effect_hash = ReadUInt32LE(buffer, offset + 0x3C)
+                spread_radius = ReadSingleLE(buffer, offset + 0x20)
             };
+
+            if (pkt.payload_type == LH_PayloadType.Control)
+            {
+                pkt.control_raw_24 = ReadUInt32LE(buffer, offset + 0x24);
+                pkt.control_raw_28 = ReadUInt64LE(buffer, offset + 0x28);
+                pkt.control_raw_30 = ReadUInt64LE(buffer, offset + 0x30);
+                pkt.control_raw_38 = ReadUInt32LE(buffer, offset + 0x38);
+                pkt.control_stop_hash = ReadUInt32LE(buffer, offset + 0x3C);
+            }
+            else if ((pkt.flags & LH_Flags.Penetration) != 0)
+            {
+                pkt.exit_dir_x = ReadSingleLE(buffer, offset + 0x24);
+                pkt.exit_dir_y = ReadSingleLE(buffer, offset + 0x28);
+                pkt.exit_dir_z = ReadSingleLE(buffer, offset + 0x2C);
+                pkt.penetration_depth = ReadSingleLE(buffer, offset + 0x30);
+                pkt.exit_energy = ReadSingleLE(buffer, offset + 0x34);
+                pkt.wave_shape = (LH_WaveShape)buffer[offset + 0x38];
+                pkt.reserved_0 = buffer[offset + 0x39];
+                pkt.reserved_1 = buffer[offset + 0x3A];
+                pkt.reserved_2 = buffer[offset + 0x3B];
+                pkt.effect_hash = ReadUInt32LE(buffer, offset + 0x3C);
+            }
+            else
+            {
+                pkt.energy = ReadSingleLE(buffer, offset + 0x24);
+                pkt.attack_sharpness = ReadSingleLE(buffer, offset + 0x28);
+                pkt.base_freq_hz = ReadSingleLE(buffer, offset + 0x2C);
+                pkt.freq_glide_hz = ReadSingleLE(buffer, offset + 0x30);
+                pkt.decay_ms = ReadSingleLE(buffer, offset + 0x34);
+                pkt.wave_shape = (LH_WaveShape)buffer[offset + 0x38];
+                pkt.reserved_0 = buffer[offset + 0x39];
+                pkt.reserved_1 = buffer[offset + 0x3A];
+                pkt.reserved_2 = buffer[offset + 0x3B];
+                pkt.effect_hash = ReadUInt32LE(buffer, offset + 0x3C);
+            }
+
+            return pkt;
+        }
+
+        public static string ReadControlGameId(in LH_EventPacket pkt)
+        {
+            byte[] raw = new byte[LH_IpcConstants.MaxGameIdBytes];
+            for (int i = 0; i < 8; i++)
+            {
+                raw[i] = (byte)(pkt.control_raw_28 >> (i * 8));
+                raw[8 + i] = (byte)(pkt.control_raw_30 >> (i * 8));
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                raw[16 + i] = (byte)(pkt.control_raw_38 >> (i * 8));
+                raw[20 + i] = (byte)(pkt.control_stop_hash >> (i * 8));
+            }
+            int len = 0;
+            while (len < raw.Length && raw[len] != 0) len++;
+            return System.Text.Encoding.UTF8.GetString(raw, 0, len);
         }
 
         private static void WriteUInt16LE(byte[] buf, int o, ushort v)

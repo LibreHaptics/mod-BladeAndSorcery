@@ -22,7 +22,18 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
     {
         Parametric = 0,
         PcmStream = 1,
-        Legacy = 2
+        Legacy = 2,
+        Control = 3
+    }
+
+    /// <summary>
+    /// Control frame operations (payload_type = Control, ABI v1.1+ Wave 6).
+    /// </summary>
+    public enum LH_ControlOp : byte
+    {
+        None = 0,
+        SetActiveGame = 1,
+        StopByHash = 2
     }
 
     /// <summary>
@@ -40,8 +51,8 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
     }
 
     /// <summary>
-    /// Event bitmask flags (ABI v1.1, offset 0x10).
-    /// Every packet MUST explicitly set either PreferEms or SuppressEms (never both, never neither).
+    /// Event bitmask flags (ABI v1.1+ Wave 6, offset 0x10).
+    /// Every parametric packet MUST explicitly set either PreferEms or SuppressEms (never both, never neither).
     /// </summary>
     [Flags]
     public enum LH_Flags : ushort
@@ -52,7 +63,11 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         Penetration = 1 << 2,   // 0x0004
         Headshot = 1 << 3,      // 0x0008
         PreferEms = 1 << 4,     // 0x0010 (ABI v1.1)
-        SuppressEms = 1 << 5    // 0x0020 (ABI v1.1)
+        SuppressEms = 1 << 5,   // 0x0020 (ABI v1.1)
+        ReplaceByHash = 1 << 6, // 0x0040 (Wave 6)
+        StopByHash = 1 << 7,    // 0x0080 (Wave 6)
+        Sustained = 1 << 8,     // 0x0100 (Wave 6)
+        SuppressVibro = 1 << 9  // 0x0200 (Wave 6)
     }
 
     /// <summary>
@@ -89,6 +104,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
         public const int PacketSizeBytes = 64;
         public const int MaxBatchPackets = 16;
+        public const int MaxGameIdBytes = 24;
 
         public const string DefaultUdpHost = "127.0.0.1";
         public const int DefaultUdpPort = 19800;
@@ -136,6 +152,21 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         [FieldOffset(0x3A)] public byte reserved_1;
         [FieldOffset(0x3B)] public byte reserved_2;
         [FieldOffset(0x3C)] public uint effect_hash;
+
+        // Union C.2: Ballistic Trajectory / Penetration (0x24 .. 0x37; 0x38..0x3F strictly zeroed)
+        [FieldOffset(0x24)] public float exit_dir_x;
+        [FieldOffset(0x28)] public float exit_dir_y;
+        [FieldOffset(0x2C)] public float exit_dir_z;
+        [FieldOffset(0x30)] public float penetration_depth;
+        [FieldOffset(0x34)] public float exit_energy;
+
+        // Union C.4: Control (payload_type = Control; 0x24..0x3F)
+        [FieldOffset(0x24)] public LH_ControlOp control_op;
+        [FieldOffset(0x24)] public uint control_raw_24;
+        [FieldOffset(0x28)] public ulong control_raw_28;
+        [FieldOffset(0x30)] public ulong control_raw_30;
+        [FieldOffset(0x38)] public uint control_raw_38;
+        [FieldOffset(0x3C)] public uint control_stop_hash;
 
         /// <summary>
         /// Constructs a sanitized, ABI v1.1 compliant parametric packet with explicit EMS modality flags.
@@ -196,6 +227,134 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 reserved_1 = 0,
                 reserved_2 = 0,
                 effect_hash = effectHash
+            };
+        }
+
+        /// <summary>
+        /// Constructs a strict ABI v1.1 C.2 ballistic Penetration trajectory packet.
+        /// Normalizes <paramref name="exitDirX"/>/<paramref name="exitDirY"/>/<paramref name="exitDirZ"/>,
+        /// clamps <paramref name="penetrationDepth"/> to [0.05..1.0] and <paramref name="exitEnergy"/> to [0.10..2.0],
+        /// and strictly zeroes bytes 0x38..0x3F.
+        /// </summary>
+        public static LH_EventPacket CreatePenetration(
+            float entryX,
+            float entryY,
+            float entryZ,
+            float exitDirX,
+            float exitDirY,
+            float exitDirZ,
+            float penetrationDepth,
+            float exitEnergy,
+            float spreadRadius = 0.36f,
+            LH_BusID bus = LH_BusID.CriticalImpact,
+            LH_ZoneHint zone = LH_ZoneHint.Torso,
+            LH_Flags flags = LH_Flags.ActiveBraking | LH_Flags.SuppressEms)
+        {
+            bool prefer = (flags & LH_Flags.PreferEms) != 0;
+            bool suppress = (flags & LH_Flags.SuppressEms) != 0;
+            if (prefer && suppress)
+            {
+                flags &= ~LH_Flags.PreferEms;
+            }
+            else if (!prefer && !suppress)
+            {
+                flags |= LH_Flags.SuppressEms;
+            }
+            flags |= LH_Flags.Penetration;
+
+            float sx = Sanitize(entryX, 0.0f);
+            float sy = Sanitize(entryY, 0.0f);
+            float sz = Sanitize(entryZ, 1.0f);
+
+            float dx = Sanitize(exitDirX, 0.0f);
+            float dy = Sanitize(exitDirY, 0.0f);
+            float dz = Sanitize(exitDirZ, 0.0f);
+            float lenSq = dx * dx + dy * dy + dz * dz;
+            if (lenSq > 1e-8f)
+            {
+                float invLen = 1.0f / (float)Math.Sqrt(lenSq);
+                dx *= invLen;
+                dy *= invLen;
+                dz *= invLen;
+            }
+            else
+            {
+                dx = 0.0f;
+                dy = 0.0f;
+                dz = sz >= 0.0f ? -1.0f : 1.0f;
+            }
+
+            return new LH_EventPacket
+            {
+                target_display_time_ns = 0UL,
+                sequence_id = 0U,
+                bus_id = bus,
+                payload_type = LH_PayloadType.Parametric,
+                zone_hint = zone,
+                reserved_byte = 0,
+                flags = flags,
+                reserved_flags = 0,
+                entry_pos_x = sx,
+                entry_pos_y = sy,
+                entry_pos_z = sz,
+                spread_radius = Clamp(Sanitize(spreadRadius, 0.36f), 0.05f, LH_IpcConstants.MaxSpreadRadius),
+                exit_dir_x = dx,
+                exit_dir_y = dy,
+                exit_dir_z = dz,
+                penetration_depth = Clamp(Sanitize(penetrationDepth, 0.85f), 0.05f, 1.0f),
+                exit_energy = Clamp(Sanitize(exitEnergy, 0.70f), 0.10f, 2.0f),
+                wave_shape = 0,
+                reserved_0 = 0,
+                reserved_1 = 0,
+                reserved_2 = 0,
+                effect_hash = 0u
+            };
+        }
+
+        /// <summary>
+        /// Constructs a Wave 6 Control packet announcing the active game ID (bytes 0x28..0x3F UTF-8).
+        /// </summary>
+        public static LH_EventPacket CreateSetActiveGame(string gameId)
+        {
+            var pkt = new LH_EventPacket
+            {
+                payload_type = LH_PayloadType.Control,
+                control_op = LH_ControlOp.SetActiveGame
+            };
+
+            if (!string.IsNullOrEmpty(gameId))
+            {
+                byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(gameId);
+                int len = Math.Min(utf8.Length, LH_IpcConstants.MaxGameIdBytes);
+                ulong q0 = 0UL;
+                ulong q1 = 0UL;
+                uint d2 = 0U;
+                uint d3 = 0U;
+                for (int i = 0; i < len; i++)
+                {
+                    if (i < 8) q0 |= (ulong)utf8[i] << (i * 8);
+                    else if (i < 16) q1 |= (ulong)utf8[i] << ((i - 8) * 8);
+                    else if (i < 20) d2 |= (uint)utf8[i] << ((i - 16) * 8);
+                    else d3 |= (uint)utf8[i] << ((i - 20) * 8);
+                }
+                pkt.control_raw_28 = q0;
+                pkt.control_raw_30 = q1;
+                pkt.control_raw_38 = d2;
+                pkt.control_stop_hash = d3;
+            }
+            return pkt;
+        }
+
+        /// <summary>
+        /// Constructs a Wave 6 Control packet stopping active sustained voices by effect hash.
+        /// </summary>
+        public static LH_EventPacket CreateStopByHash(uint effectHash)
+        {
+            return new LH_EventPacket
+            {
+                payload_type = LH_PayloadType.Control,
+                control_op = LH_ControlOp.StopByHash,
+                control_stop_hash = effectHash
             };
         }
 

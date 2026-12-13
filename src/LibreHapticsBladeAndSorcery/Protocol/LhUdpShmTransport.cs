@@ -30,6 +30,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         private readonly Action<string> _logWarning;
 
         private readonly byte[] _scratchBuffer = new byte[LH_IpcConstants.PacketSizeBytes * LH_IpcConstants.MaxBatchPackets];
+        private readonly byte[] _controlScratch = new byte[LH_IpcConstants.PacketSizeBytes];
         private readonly LH_EventPacket[] _singlePacketSlot = new LH_EventPacket[1];
 
         private string _udpHost;
@@ -50,6 +51,8 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         private uint _sequenceCounter;
         private long _lastErrorLogMs = -LogThrottleIntervalMs;
         private LhTransportKind _lastLoggedTransport = LhTransportKind.None;
+        private string _activeGameId;
+        private bool _sendingHandshake;
         private bool _disposed;
 
         public LhTransportKind ActiveTransport
@@ -156,6 +159,25 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             LogTransportChangeIfNeeded();
         }
 
+        public bool SendSetActiveGame(string gameId)
+        {
+            if (_disposed || string.IsNullOrEmpty(gameId))
+            {
+                return false;
+            }
+            _activeGameId = gameId;
+            return Send(LH_EventPacket.CreateSetActiveGame(gameId));
+        }
+
+        public bool SendStopByHash(uint effectHash)
+        {
+            if (_disposed || effectHash == 0u)
+            {
+                return false;
+            }
+            return Send(LH_EventPacket.CreateStopByHash(effectHash));
+        }
+
         public bool Send(in LH_EventPacket packet)
         {
             _singlePacketSlot[0] = packet;
@@ -196,7 +218,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             for (int i = 0; i < count; i++)
             {
                 LH_EventPacket pkt = packets[i];
-                if (pkt.sequence_id == 0u)
+                if (pkt.payload_type != LH_PayloadType.Control && pkt.sequence_id == 0u)
                 {
                     pkt.sequence_id = ++_sequenceCounter;
                 }
@@ -206,13 +228,14 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             // Tier 1 dispatch: 128 KB SHM ring
             if (_shmAccessor != null)
             {
-                if (TryWriteBatchShm(count))
+                if (TryWriteBatchShm(_scratchBuffer, count))
                 {
                     PacketsSent += count;
                     return true;
                 }
 
                 CleanupShm();
+                EnsureUdpOrFallback();
                 LogTransportChangeIfNeeded();
             }
 
@@ -243,7 +266,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                     if (IsSocketUnsupportedError(sex.SocketErrorCode) && _isAndroid && _androidFallbackFactory != null)
                     {
                         SwitchToAndroidFallback("C# UDP Socket unsupported (" + sex.SocketErrorCode + ")");
-                        return TrySendAndroidFallback(totalBytes, count);
+                        return TrySendAndroidFallback(_scratchBuffer, totalBytes, count);
                     }
 
                     SendErrors++;
@@ -259,7 +282,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                     if (_isAndroid && _androidFallbackFactory != null)
                     {
                         SwitchToAndroidFallback("C# UDP Socket threw " + ex.GetType().Name + ": " + ex.Message);
-                        return TrySendAndroidFallback(totalBytes, count);
+                        return TrySendAndroidFallback(_scratchBuffer, totalBytes, count);
                     }
 
                     LogThrottledWarning("UDP send failed (" + ex.GetType().Name + "): " + ex.Message);
@@ -270,7 +293,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
             if (_usingAndroidFallback)
             {
-                return TrySendAndroidFallback(totalBytes, count);
+                return TrySendAndroidFallback(_scratchBuffer, totalBytes, count);
             }
 
             SendErrors++;
@@ -349,7 +372,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             }
         }
 
-        private bool TryWriteBatchShm(int count)
+        private bool TryWriteBatchShm(byte[] buffer, int count)
         {
             if (_shmAccessor == null) return false;
 
@@ -366,7 +389,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 {
                     uint slot = head % _shmRingCapacity;
                     long destOffset = LH_IpcConstants.RingOffsetBytes + (long)slot * LH_IpcConstants.PacketSizeBytes;
-                    _shmAccessor.WriteArray(destOffset, _scratchBuffer, i * LH_IpcConstants.PacketSizeBytes, LH_IpcConstants.PacketSizeBytes);
+                    _shmAccessor.WriteArray(destOffset, buffer, i * LH_IpcConstants.PacketSizeBytes, LH_IpcConstants.PacketSizeBytes);
                     Thread.MemoryBarrier();
                     head++;
                     _shmAccessor.Write(0x08, head);
@@ -448,7 +471,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             }
         }
 
-        private bool TrySendAndroidFallback(int totalBytes, int count)
+        private bool TrySendAndroidFallback(byte[] buffer, int totalBytes, int count)
         {
             if (_androidFallback == null)
             {
@@ -458,7 +481,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
             try
             {
-                if (_androidFallback.TrySend(_scratchBuffer, totalBytes))
+                if (_androidFallback.TrySend(buffer, totalBytes))
                 {
                     PacketsSent += count;
                     return true;
@@ -483,6 +506,44 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 || error == SocketError.OperationNotSupported;
         }
 
+        private void SendControlPacketDirect(in LH_EventPacket ctrl)
+        {
+            if (_disposed) return;
+
+            LhPacketSerializer.WriteLittleEndian(_controlScratch, 0, in ctrl);
+
+            if (_shmAccessor != null)
+            {
+                if (TryWriteBatchShm(_controlScratch, 1))
+                {
+                    PacketsSent++;
+                }
+                return;
+            }
+
+            if (_usingAndroidFallback && _androidFallback != null)
+            {
+                TrySendAndroidFallback(_controlScratch, LH_IpcConstants.PacketSizeBytes, 1);
+                return;
+            }
+
+            if (_udpSocket != null && _udpEndPoint != null)
+            {
+                try
+                {
+                    int sent = _udpSocket.SendTo(_controlScratch, 0, LH_IpcConstants.PacketSizeBytes, SocketFlags.None, _udpEndPoint);
+                    if (sent == LH_IpcConstants.PacketSizeBytes)
+                    {
+                        PacketsSent++;
+                    }
+                }
+                catch
+                {
+                    // Never allow handshake re-announcement to throw or corrupt batch state
+                }
+            }
+        }
+
         private void LogTransportChangeIfNeeded()
         {
             LhTransportKind current = ActiveTransport;
@@ -490,6 +551,19 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             {
                 _lastLoggedTransport = current;
                 _logInfo?.Invoke("[LibreHaptics] Active transport: " + ActiveTransportDescription);
+                if (current != LhTransportKind.None && !_sendingHandshake && !string.IsNullOrEmpty(_activeGameId))
+                {
+                    _sendingHandshake = true;
+                    try
+                    {
+                        var ctrl = LH_EventPacket.CreateSetActiveGame(_activeGameId);
+                        SendControlPacketDirect(in ctrl);
+                    }
+                    finally
+                    {
+                        _sendingHandshake = false;
+                    }
+                }
             }
         }
 

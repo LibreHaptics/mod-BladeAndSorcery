@@ -231,6 +231,63 @@ namespace LibreHaptics.BladeAndSorcery.Spatial
         }
 
         /// <summary>
+        /// Projects a dimensionless 3D world direction (e.g. a normalized Gravity Push incoming vector)
+        /// onto the horizontal unit torso cylinder without dividing Y by torso half-height in meters.
+        /// </summary>
+        public static TcsHitPoint ProjectDirection(
+            Vec3 worldDirection,
+            Vec3 playerForward,
+            float verticalScale = 0.70f)
+        {
+            float fx = 0f;
+            float fz = 1f;
+            if (playerForward.IsFinite())
+            {
+                float flenSq = playerForward.X * playerForward.X + playerForward.Z * playerForward.Z;
+                if (flenSq > 1e-6f)
+                {
+                    float inv = 1f / (float)Math.Sqrt(flenSq);
+                    fx = playerForward.X * inv;
+                    fz = playerForward.Z * inv;
+                }
+            }
+
+            float rx = fz;
+            float rz = -fx;
+
+            float ux = 0f;
+            float uz = 1f;
+            float ny = 0f;
+
+            if (worldDirection.IsFinite())
+            {
+                float lenSq = worldDirection.X * worldDirection.X +
+                              worldDirection.Y * worldDirection.Y +
+                              worldDirection.Z * worldDirection.Z;
+                if (lenSq > 1e-6f)
+                {
+                    float inv3 = 1f / (float)Math.Sqrt(lenSq);
+                    float dx = worldDirection.X * inv3;
+                    float dy = worldDirection.Y * inv3;
+                    float dz = worldDirection.Z * inv3;
+
+                    float localX = dx * rx + dz * rz;
+                    float localZ = dx * fx + dz * fz;
+                    float horizSq = localX * localX + localZ * localZ;
+                    if (horizSq > 1e-6f)
+                    {
+                        float invH = 1f / (float)Math.Sqrt(horizSq);
+                        ux = localX * invH;
+                        uz = localZ * invH;
+                    }
+                    ny = Clamp(dy * verticalScale, TorsoMinY, TorsoMaxY);
+                }
+            }
+
+            return new TcsHitPoint(ux, ny, uz, LH_ZoneHint.Torso, false);
+        }
+
+        /// <summary>
         /// Computes the opposite exit point across the torso unit cylinder for deep through-body piercing.
         /// </summary>
         public static TcsHitPoint ProjectOppositeTorsoExit(in TcsHitPoint entry)

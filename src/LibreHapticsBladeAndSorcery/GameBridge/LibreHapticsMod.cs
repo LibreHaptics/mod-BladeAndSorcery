@@ -98,6 +98,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             // Synchronize resolved host/port (in case LH_UDP_HOST / LH_UDP_PORT env vars were set)
             Config.UdpHost = _transport.UdpHost;
             Config.UdpPort = _transport.UdpPort;
+            _transport.SendSetActiveGame(EffectTags.GameId);
 
             _synth = new BasHapticSynthesizer(_transport, Config);
 
@@ -126,12 +127,17 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             }
 
             if (_boundCreature == null) return;
-            if (TimeManager.isPaused) return;
+            if (TimeManager.isPaused)
+            {
+                _synth.StopAllSustained();
+                return;
+            }
 
             long nowMs = GetMonotonicMs();
             bool isDead = _boundCreature.isKilled || _boundCreature.currentHealth <= 0f;
 
-            // 0. Advance active multi-step torso slash trajectories (50 ms cadence)
+            // 0. Advance active multi-step torso slash trajectories and expire idle sustained loops
+            _synth.TickSustainedExpiry(nowMs);
             if (!isDead)
             {
                 _synth.TickPendingPaths(nowMs);
@@ -662,9 +668,13 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             {
                 UnbindPlayerCreature();
             }
-            else if (eventTime == EventTime.OnEnd && Player.currentCreature != null)
+            else if (eventTime == EventTime.OnEnd)
             {
-                BindPlayerCreature(Player.currentCreature);
+                _transport?.SendSetActiveGame(EffectTags.GameId);
+                if (Player.currentCreature != null)
+                {
+                    BindPlayerCreature(Player.currentCreature);
+                }
             }
         }
 
@@ -860,7 +870,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             }
 
             bool isMetal = !isStaticWorld && IsMetalCollision(otherMaterial, otherGroup, ci);
-            if (_synth.EmitMeleeHit(hands, speed, isMetal, nowMs, isStaticWorld))
+            ClassifyHeldMeleeWeapon(heldItem, hands, ci, out MeleeWeaponClass weaponClass, out bool isBlunt);
+            if (_synth.EmitMeleeHit(hands, speed, isMetal, nowMs, isStaticWorld, weaponClass, isBlunt))
             {
                 if (!isStaticWorld)
                 {
@@ -1004,6 +1015,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (_boundCreature != null && creature == _boundCreature && _activeBowString == bowString)
             {
+                _synth?.StopBowDraw();
                 _activeBowString = null;
                 _lastBowPullRatio = 0f;
             }
@@ -1056,7 +1068,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnMergeCastStep(SpellMergeData merge, Mana.CastStep step)
         {
             if (_synth == null || merge == null) return;
-            if (step == Mana.CastStep.MergeFireStart || step == Mana.CastStep.MergeCharged)
+            // Fire ONLY on MergeFireStart so full-charge + cast never double-triggers EmitSpellMergeCast.
+            if (step == Mana.CastStep.MergeFireStart)
             {
                 _synth.EmitSpellMergeCast(ResolveMergeElement(merge));
             }
@@ -1446,12 +1459,10 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (_synth == null || _boundCreature == null) return;
 
-            UnityMathExtensions.GetPlayerTorsoFrame(_boundCreature, out _, out Vec3 playerForward, out float torsoHalfHeight);
-            TcsHitPoint hit = TcsProjector.ProjectHit(
+            UnityMathExtensions.GetPlayerTorsoFrame(_boundCreature, out _, out Vec3 playerForward, out _);
+            TcsHitPoint hit = TcsProjector.ProjectDirection(
                 UnityMathExtensions.ToVec3(worldIncomingDelta),
-                playerForward,
-                BodyPartKind.Torso,
-                torsoHalfHeight);
+                playerForward);
 
             _synth.EmitPlayerDamage(
                 in hit,
@@ -1515,6 +1526,58 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (left) return HandMask.Left;
             if (right) return HandMask.Right;
             return HandMask.None;
+        }
+
+        private static void ClassifyHeldMeleeWeapon(
+            Item heldItem,
+            HandMask hands,
+            CollisionInstance ci,
+            out MeleeWeaponClass weaponClass,
+            out bool isBlunt)
+        {
+            isBlunt = ci.damageStruct.damageType == DamageType.Blunt;
+            weaponClass = MeleeWeaponClass.Medium;
+
+            string id = heldItem?.itemId ?? string.Empty;
+            string category = heldItem?.data?.category ?? string.Empty;
+
+            if (ContainsAnyCI(id, "Hammer", "Maul", "Mace", "Club", "Morningstar", "Staff", "Flail") ||
+                ContainsAnyCI(category, "Blunt", "Mace", "Maul", "Hammer", "Staff"))
+            {
+                isBlunt = true;
+            }
+
+            if (ContainsAnyCI(id, "Dagger", "Knife", "Shortsword", "Dirk", "Hatchet", "Kunai", "Shiv") ||
+                ContainsAnyCI(category, "Dagger", "Knife"))
+            {
+                weaponClass = MeleeWeaponClass.Light;
+                return;
+            }
+
+            if (hands == HandMask.Both ||
+                ContainsAnyCI(id, "Greatsword", "Claymore", "Battleaxe", "Warhammer", "Maul", "Halberd", "Bardiche", "Spear", "Pike", "Great") ||
+                ContainsAnyCI(category, "Greatsword", "TwoHanded", "Polearm", "Heavy"))
+            {
+                weaponClass = MeleeWeaponClass.Heavy;
+                return;
+            }
+
+            float mass = heldItem?.physicBody != null ? heldItem.physicBody.mass : 0f;
+            if (mass > 0.05f)
+            {
+                if (mass < 1.15f) weaponClass = MeleeWeaponClass.Light;
+                else if (mass >= 2.20f) weaponClass = MeleeWeaponClass.Heavy;
+            }
+        }
+
+        private static bool ContainsAnyCI(string source, params string[] needles)
+        {
+            if (string.IsNullOrEmpty(source)) return false;
+            for (int i = 0; i < needles.Length; i++)
+            {
+                if (source.IndexOf(needles[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
         }
 
         private static bool IsMetalCollision(MaterialData otherMaterial, ColliderGroup otherGroup, CollisionInstance ci)

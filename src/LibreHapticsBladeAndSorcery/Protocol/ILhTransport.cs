@@ -33,6 +33,8 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
         bool Send(in LH_EventPacket packet);
         bool SendBatch(LH_EventPacket[] packets, int count);
+        bool SendSetActiveGame(string gameId);
+        bool SendStopByHash(uint effectHash);
         void ReconfigureUdp(string host, int port);
     }
 }
