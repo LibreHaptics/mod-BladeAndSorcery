@@ -7,6 +7,17 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.1.1); defaults to v<ModVersion> from manifest.json"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish GitHub Release (false = test + AI changelog dry-run only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -14,6 +25,9 @@ permissions:
 jobs:
   test-and-validate:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,17 +70,40 @@ jobs:
       - name: Run unit & UDP loopback tests (no game DLLs required)
         run: dotnet test tests/LibreHapticsBladeAndSorcery.Tests/LibreHapticsBladeAndSorcery.Tests.csproj -c Release --verbosity normal
 
+      - name: Resolve release tag and publish flag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          MOD_VER="$(python3 -c 'import json; print(json.load(open("manifest.json", encoding="utf-8"))["ModVersion"])')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_PUBLISH="true"
+          else
+            TAG="${INPUT_TAG:-v${MOD_VER}}"
+            SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
+          fi
+          TAG_VER="${TAG#v}"
+          TAG_VER="${TAG_VER#V}"
+          if [[ "${SHOULD_PUBLISH}" == "true" && "${TAG_VER}" != "${MOD_VER}" ]]; then
+            echo "::error::Release tag version ('${TAG_VER}') does not match manifest.json ModVersion ('${MOD_VER}')."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
+
   changelog:
     needs: test-and-validate
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     uses: LibreHaptics/.github/.github/workflows/ai-changelog.yml@main
     with:
-      tag: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+      tag: ${{ needs.test-and-validate.outputs.tag }}
     secrets: inherit
 
   release:
     needs: [ test-and-validate, changelog ]
-    if: always() && needs.test-and-validate.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    if: always() && needs.test-and-validate.result == 'success' && needs.test-and-validate.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -104,6 +141,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.test-and-validate.outputs.tag }}
           files: |
             dist/LibreHaptics-BladeAndSorcery-*.zip
             dist/LibreHaptics-BladeAndSorcery-*.zip.sha256
