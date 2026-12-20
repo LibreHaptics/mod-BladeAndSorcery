@@ -283,5 +283,190 @@ namespace LibreHaptics.BladeAndSorcery.Tests
                 if (File.Exists(tmpPath)) File.Delete(tmpPath);
             }
         }
+
+        [Fact]
+        public void SharedMemory_EnvPathOverride_AttachesAndWrites()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_envshm_{Guid.NewGuid():N}.bin");
+            string prevEnv = Environment.GetEnvironmentVariable("LH_SHM_PATH");
+            try
+            {
+                byte[] init = CreateValidShmBuffer();
+                File.WriteAllBytes(tmpPath, init);
+                Environment.SetEnvironmentVariable("LH_SHM_PATH", tmpPath);
+
+                using var transport = new LhUdpShmTransport(
+                    udpHost: "127.0.0.1",
+                    udpPort: 19898,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: null);
+
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+                Assert.Contains(tmpPath, transport.ActiveTransportDescription);
+
+                var pkt = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                    0f, 0.1f, 1f, 0.3f, 0.65f, 0.8f, 120f, -15f, 70f,
+                    LH_WaveShape.Sine, EffectTags.PlayerDamage_Slash);
+                Assert.True(transport.Send(in pkt));
+
+                byte[] after = File.ReadAllBytes(tmpPath);
+                Assert.Equal(1u, BitConverter.ToUInt32(after, 0x08));
+                var stored = LhPacketSerializer.ReadLittleEndian(after, LH_IpcConstants.RingOffsetBytes);
+                Assert.Equal(EffectTags.PlayerDamage_Slash, stored.effect_hash);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LH_SHM_PATH", prevEnv);
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+        }
+
+        [Fact]
+        public void SharedMemory_FullRingAndInsufficientSpace_FallsBackToUdpWithoutOverwriting()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_fullring_{Guid.NewGuid():N}.bin");
+            using var rx = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            rx.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            rx.ReceiveTimeout = 1000;
+            int port = ((IPEndPoint)rx.LocalEndPoint).Port;
+
+            try
+            {
+                byte[] init = CreateValidShmBuffer();
+                // Mark ring almost full: 1 free slot left (tail = 0, head = capacity - 1)
+                uint almostFullHead = (uint)LH_IpcConstants.DefaultRingCapacity - 1u;
+                BitConverter.GetBytes(almostFullHead).CopyTo(init, 0x08);
+                BitConverter.GetBytes(0u).CopyTo(init, 0x0C);
+                // Sentinel byte in slot 0 (unread) to verify it is never overwritten
+                init[LH_IpcConstants.RingOffsetBytes] = 0xAA;
+                File.WriteAllBytes(tmpPath, init);
+
+                using var transport = new LhUdpShmTransport(
+                    udpHost: "127.0.0.1",
+                    udpPort: port,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: tmpPath);
+
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+
+                var batch2 = new[]
+                {
+                    LH_EventPacket.CreateParametric(
+                        LH_BusID.WeaponRecoil, LH_ZoneHint.ArmRight, LH_Flags.PreferEms,
+                        1.4f, 0.3f, 0.2f, 0.25f, 0.72f, 0.9f, 150f, -20f, 80f,
+                        LH_WaveShape.Impulse, EffectTags.MeleeHit_Right),
+                    LH_EventPacket.CreateParametric(
+                        LH_BusID.WeaponRecoil, LH_ZoneHint.ArmLeft, LH_Flags.PreferEms,
+                        -1.4f, 0.3f, 0.2f, 0.25f, 0.44f, 0.8f, 140f, -15f, 70f,
+                        LH_WaveShape.Triangle, EffectTags.MeleeHit_Left)
+                };
+
+                // 2 packets do not fit in 1 remaining slot -> must fall back to UDP, keep SHM connected, keep head unchanged
+                Assert.True(transport.SendBatch(batch2, 2));
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+
+                byte[] rxBuf = new byte[512];
+                EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                int received = rx.ReceiveFrom(rxBuf, ref ep);
+                Assert.Equal(128, received);
+                Assert.Equal(EffectTags.MeleeHit_Right, LhPacketSerializer.ReadLittleEndian(rxBuf, 0).effect_hash);
+                Assert.Equal(EffectTags.MeleeHit_Left, LhPacketSerializer.ReadLittleEndian(rxBuf, 64).effect_hash);
+
+                byte[] mid = File.ReadAllBytes(tmpPath);
+                Assert.Equal(almostFullHead, BitConverter.ToUInt32(mid, 0x08));
+                Assert.Equal(0xAA, mid[LH_IpcConstants.RingOffsetBytes]);
+
+                // Advance tail so ring has free capacity -> subsequent single packet goes through SHM again
+                using (var fs = new FileStream(tmpPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    fs.Seek(0x0C, SeekOrigin.Begin);
+                    byte[] newTail = BitConverter.GetBytes(almostFullHead);
+                    fs.Write(newTail, 0, newTail.Length);
+                    fs.Flush(flushToDisk: false);
+                }
+
+                var single = LH_EventPacket.CreateParametric(
+                    LH_BusID.UiFeedback, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                    0f, 0f, 1f, 0.2f, 0.5f, 0.6f, 110f, 0f, 50f,
+                    LH_WaveShape.Sine, EffectTags.Grab_Right);
+                Assert.True(transport.Send(in single));
+
+                byte[] after = File.ReadAllBytes(tmpPath);
+                Assert.Equal(almostFullHead + 1u, BitConverter.ToUInt32(after, 0x08));
+            }
+            finally
+            {
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+        }
+
+        [Fact]
+        public void SharedMemory_ZeroedMagic_DetachesFallsBackAndReconnects()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_reconnect_{Guid.NewGuid():N}.bin");
+            using var rx = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            rx.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            rx.ReceiveTimeout = 1000;
+            int port = ((IPEndPoint)rx.LocalEndPoint).Port;
+
+            try
+            {
+                File.WriteAllBytes(tmpPath, CreateValidShmBuffer());
+
+                using var transport = new LhUdpShmTransport(
+                    udpHost: "127.0.0.1",
+                    udpPort: port,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: tmpPath,
+                    shmRetryIntervalMs: 25L);
+
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+
+                // Simulate Player shutdown zeroing magic signature
+                using (var fs = new FileStream(tmpPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    fs.Seek(0x04, SeekOrigin.Begin);
+                    fs.Write(new byte[4], 0, 4);
+                    fs.Flush(flushToDisk: false);
+                }
+
+                var pkt = LH_EventPacket.CreateParametric(
+                    LH_BusID.CriticalImpact, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                    0f, 0.2f, 1f, 0.4f, 0.9f, 0.9f, 130f, -20f, 90f,
+                    LH_WaveShape.Impulse, EffectTags.PlayerDamage_Slash);
+                Assert.True(transport.Send(in pkt));
+                Assert.Equal(LhTransportKind.Udp, transport.ActiveTransport);
+
+                byte[] rxBuf = new byte[128];
+                EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                Assert.Equal(64, rx.ReceiveFrom(rxBuf, ref ep));
+
+                // Restore valid header and wait past short test retry interval -> reconnects
+                System.Threading.Thread.Sleep(40);
+                File.WriteAllBytes(tmpPath, CreateValidShmBuffer());
+                Assert.True(transport.Send(in pkt));
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+                Assert.Equal(1u, BitConverter.ToUInt32(File.ReadAllBytes(tmpPath), 0x08));
+            }
+            finally
+            {
+                if (File.Exists(tmpPath)) File.Delete(tmpPath);
+            }
+        }
+
+        private static byte[] CreateValidShmBuffer()
+        {
+            byte[] buf = new byte[LH_IpcConstants.TotalShmBytes];
+            BitConverter.GetBytes(LH_IpcConstants.ProtocolVersion).CopyTo(buf, 0x00);
+            BitConverter.GetBytes(LH_IpcConstants.MagicSignature).CopyTo(buf, 0x04);
+            BitConverter.GetBytes(0u).CopyTo(buf, 0x08);
+            BitConverter.GetBytes(0u).CopyTo(buf, 0x0C);
+            BitConverter.GetBytes((uint)LH_IpcConstants.DefaultRingCapacity).CopyTo(buf, 0x10);
+            return buf;
+        }
     }
 }

@@ -4,14 +4,17 @@ using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace LibreHaptics.BladeAndSorcery.Protocol
 {
     /// <summary>
     /// Three-tier, zero-allocation, non-blocking LibreHaptics ABI v1.1 transport:
-    /// 1. PCVR (Windows): 128 KB Shared Memory (Local\LH_SharedHapticInterface_v1) with safe MemoryMappedViewAccessor,
-    ///    validating magic_signature == 0x4D4F4F4C and ring_capacity > 0, retrying every 3 seconds if daemon starts late.
+    /// 1. PCVR (Windows / Steam Proton): 128 KB Shared Memory (Local\LH_SharedHapticInterface_v1,
+    ///    then LH_SHM_PATH / Z:\dev\shm\librehaptics_loom_v1 for Proton/Wine file-backed SHM),
+    ///    validating magic_signature == 0x4D4F4F4C on attach and on every write, checking ring tail
+    ///    before writing, and retrying every 3 seconds if the Player starts late.
     /// 2. Quest Nomad &amp; PCVR fallback: non-blocking System.Net.Sockets.Socket UDP to 127.0.0.1:19800 (configurable).
     /// 3. Nomad IL2CPP emergency fallback: platform-injected IDatagramFallback (java.net.DatagramSocket via AndroidJavaObject)
     ///    if System.Net.Sockets.Socket fails due to IL2CPP stripping or runtime restrictions.
@@ -19,12 +22,56 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
     /// </summary>
     public sealed class LhUdpShmTransport : ILhTransport
     {
-        private const long ShmRetryIntervalMs = 3000L;
+        private const long DefaultShmRetryIntervalMs = 3000L;
         private const long LogThrottleIntervalMs = 30000L;
+
+        private const uint FileMapReadWrite = 0x0006u;        // FILE_MAP_READ | FILE_MAP_WRITE
+        private const uint GenericReadWrite = 0xC0000000u;    // GENERIC_READ | GENERIC_WRITE
+        private const uint FileShareReadWriteDelete = 0x07u;  // READ | WRITE | DELETE
+        private const uint OpenExisting = 3u;
+        private const uint FileAttributeNormal = 0x80u;
+        private const uint PageReadWrite = 0x04u;
+        private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr OpenFileMappingA(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr CreateFileA(
+            string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+            uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileSizeEx(IntPtr hFile, out long lpFileSize);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr CreateFileMappingA(
+            IntPtr hFile, IntPtr lpFileMappingAttributes, uint flProtect,
+            uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(
+            IntPtr hFileMappingObject, uint dwDesiredAccess,
+            uint dwFileOffsetHigh, uint dwFileOffsetLow, UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private enum ShmWriteStatus
+        {
+            Ok = 0,
+            RingFull = 1,
+            Invalidated = 2
+        }
 
         private readonly bool _isAndroid;
         private readonly bool _forceUdpOnly;
         private readonly string _customShmFilePath;
+        private readonly long _shmRetryIntervalMs;
         private readonly Func<string, int, IDatagramFallback> _androidFallbackFactory;
         private readonly Action<string> _logInfo;
         private readonly Action<string> _logWarning;
@@ -38,8 +85,11 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
         private MemoryMappedFile _mmf;
         private MemoryMappedViewAccessor _shmAccessor;
+        private IntPtr _winShmMap = IntPtr.Zero;
+        private IntPtr _winShmView = IntPtr.Zero;
+        private string _connectedShmLabel;
         private uint _shmRingCapacity = LH_IpcConstants.DefaultRingCapacity;
-        private long _lastShmRetryMs = -ShmRetryIntervalMs;
+        private long _lastShmRetryMs;
 
         private Socket _udpSocket;
         private IPEndPoint _udpEndPoint;
@@ -55,11 +105,13 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         private bool _sendingHandshake;
         private bool _disposed;
 
+        private bool IsShmConnected => _shmAccessor != null || _winShmView != IntPtr.Zero;
+
         public LhTransportKind ActiveTransport
         {
             get
             {
-                if (_shmAccessor != null) return LhTransportKind.Shm;
+                if (IsShmConnected) return LhTransportKind.Shm;
                 if (_usingAndroidFallback && _androidFallback != null) return LhTransportKind.AndroidJavaUdp;
                 if (_udpSocket != null) return LhTransportKind.Udp;
                 return LhTransportKind.None;
@@ -73,6 +125,8 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 switch (ActiveTransport)
                 {
                     case LhTransportKind.Shm:
+                        if (!string.IsNullOrEmpty(_connectedShmLabel))
+                            return _connectedShmLabel;
                         return string.IsNullOrEmpty(_customShmFilePath)
                             ? "SHM (" + LH_IpcConstants.WindowsShmName + ")"
                             : "SHM (" + _customShmFilePath + ")";
@@ -99,11 +153,14 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             string customShmFilePath = null,
             Func<string, int, IDatagramFallback> androidFallbackFactory = null,
             Action<string> logInfo = null,
-            Action<string> logWarning = null)
+            Action<string> logWarning = null,
+            long shmRetryIntervalMs = DefaultShmRetryIntervalMs)
         {
             _isAndroid = isAndroid;
             _forceUdpOnly = forceUdpOnly;
             _customShmFilePath = customShmFilePath;
+            _shmRetryIntervalMs = shmRetryIntervalMs >= 0L ? shmRetryIntervalMs : DefaultShmRetryIntervalMs;
+            _lastShmRetryMs = -_shmRetryIntervalMs;
             _androidFallbackFactory = androidFallbackFactory;
             _logInfo = logInfo;
             _logWarning = logWarning;
@@ -200,11 +257,11 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 count = LH_IpcConstants.MaxBatchPackets;
             }
 
-            // Tier 1: periodic lightweight SHM probe on PCVR (or custom test SHM file)
-            if (ShouldUseShm() && _shmAccessor == null)
+            // Tier 1: periodic lightweight SHM probe on PCVR (or custom/env SHM file)
+            if (ShouldUseShm() && !IsShmConnected)
             {
                 long nowMs = GetMonotonicMs();
-                if (nowMs - _lastShmRetryMs >= ShmRetryIntervalMs)
+                if (nowMs - _lastShmRetryMs >= _shmRetryIntervalMs)
                 {
                     if (TryConnectShm())
                     {
@@ -226,17 +283,22 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             }
 
             // Tier 1 dispatch: 128 KB SHM ring
-            if (_shmAccessor != null)
+            if (IsShmConnected)
             {
-                if (TryWriteBatchShm(_scratchBuffer, count))
+                ShmWriteStatus writeStatus = TryWriteBatchShm(_scratchBuffer, count);
+                if (writeStatus == ShmWriteStatus.Ok)
                 {
                     PacketsSent += count;
                     return true;
                 }
 
-                CleanupShm();
-                EnsureUdpOrFallback();
-                LogTransportChangeIfNeeded();
+                if (writeStatus == ShmWriteStatus.Invalidated)
+                {
+                    CleanupShm();
+                    EnsureUdpOrFallback();
+                    LogTransportChangeIfNeeded();
+                }
+                // On RingFull, keep healthy SHM attached and fall through to UDP without overwriting unread slots
             }
 
             // Tier 2 / Tier 3 dispatch: Non-blocking UDP socket or AndroidJavaObject fallback
@@ -304,64 +366,85 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         {
             if (_forceUdpOnly || _isAndroid) return false;
             if (!string.IsNullOrWhiteSpace(_customShmFilePath)) return true;
+            if (!string.IsNullOrWhiteSpace(SafeGetEnv("LH_SHM_PATH"))) return true;
+            return IsWindowsPlatform();
+        }
+
+        private static bool IsWindowsPlatform()
+        {
+#if NET5_0_OR_GREATER
+            return OperatingSystem.IsWindows();
+#else
             return Environment.OSVersion.Platform == PlatformID.Win32NT;
+#endif
         }
 
         private bool TryConnectShm()
         {
             if (_disposed || !ShouldUseShm()) return false;
-            if (_shmAccessor != null) return true;
+            if (IsShmConnected) return true;
 
             _lastShmRetryMs = GetMonotonicMs();
-            FileStream fs = null;
 
+            if (!string.IsNullOrWhiteSpace(_customShmFilePath))
+            {
+                return TryConnectFileBackedManaged(_customShmFilePath, "SHM (" + _customShmFilePath + ")");
+            }
+
+            if (IsWindowsPlatform())
+            {
+                return TryConnectWindowsOrProtonShm();
+            }
+
+            string envShmPath = SafeGetEnv("LH_SHM_PATH");
+            if (!string.IsNullOrWhiteSpace(envShmPath))
+            {
+                return TryConnectFileBackedManaged(envShmPath.Trim(), "SHM (" + envShmPath.Trim() + ")");
+            }
+
+            return false;
+        }
+
+        private bool TryConnectFileBackedManaged(string filePath, string label)
+        {
+            FileStream fs = null;
             try
             {
-                if (!string.IsNullOrWhiteSpace(_customShmFilePath))
+                if (!File.Exists(filePath)) return false;
+
+                fs = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.ReadWrite | FileShare.Delete);
+
+                if (fs.Length < LH_IpcConstants.TotalShmBytes)
                 {
-                    if (!File.Exists(_customShmFilePath)) return false;
-                    fs = new FileStream(_customShmFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
-                    if (fs.Length < LH_IpcConstants.TotalShmBytes)
-                    {
-                        fs.Dispose();
-                        return false;
-                    }
-                    _mmf = MemoryMappedFile.CreateFromFile(
-                        fs,
-                        mapName: null,
-                        capacity: LH_IpcConstants.TotalShmBytes,
-                        access: MemoryMappedFileAccess.ReadWrite,
-                        inheritability: HandleInheritability.None,
-                        leaveOpen: false);
-                    fs = null;
+                    fs.Dispose();
+                    return false;
                 }
-                else
-                {
-#if NET5_0_OR_GREATER
-                    if (!OperatingSystem.IsWindows()) return false;
-#else
-                    if (Environment.OSVersion.Platform != PlatformID.Win32NT) return false;
-#endif
-                    _mmf = MemoryMappedFile.OpenExisting(
-                        LH_IpcConstants.WindowsShmName,
-                        MemoryMappedFileRights.ReadWrite);
-                }
+
+                _mmf = MemoryMappedFile.CreateFromFile(
+                    fs,
+                    mapName: null,
+                    capacity: LH_IpcConstants.TotalShmBytes,
+                    access: MemoryMappedFileAccess.ReadWrite,
+                    inheritability: HandleInheritability.None,
+                    leaveOpen: false);
+                fs = null;
 
                 _shmAccessor = _mmf.CreateViewAccessor(0, LH_IpcConstants.TotalShmBytes, MemoryMappedFileAccess.ReadWrite);
 
                 uint magic = _shmAccessor.ReadUInt32(0x04);
                 uint capacity = _shmAccessor.ReadUInt32(0x10);
-                bool valid = magic == LH_IpcConstants.MagicSignature
-                    && capacity > 0u
-                    && (long)capacity * LH_IpcConstants.PacketSizeBytes <= LH_IpcConstants.RingRegionBytes;
-
-                if (!valid)
+                if (!IsValidHeader(magic, capacity))
                 {
                     CleanupShm();
                     return false;
                 }
 
                 _shmRingCapacity = capacity;
+                _connectedShmLabel = label;
                 return true;
             }
             catch
@@ -372,33 +455,176 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             }
         }
 
-        private bool TryWriteBatchShm(byte[] buffer, int count)
+        private bool TryConnectWindowsOrProtonShm()
         {
-            if (_shmAccessor == null) return false;
+            IntPtr hMap = IntPtr.Zero;
+            IntPtr view = IntPtr.Zero;
+            string label = null;
 
             try
             {
-                uint magic = _shmAccessor.ReadUInt32(0x04);
-                if (magic != LH_IpcConstants.MagicSignature)
+                // Tier 1a: Native Windows named shared memory
+                hMap = OpenFileMappingA(FileMapReadWrite, false, LH_IpcConstants.WindowsShmName);
+                if (hMap != IntPtr.Zero)
                 {
+                    label = "SHM (" + LH_IpcConstants.WindowsShmName + ")";
+                }
+                else
+                {
+                    // Tier 1b: Steam Proton / Wine backing file (LH_SHM_PATH or Z:\dev\shm\librehaptics_loom_v1)
+                    string shmPath = SafeGetEnv("LH_SHM_PATH");
+                    if (string.IsNullOrWhiteSpace(shmPath))
+                    {
+                        shmPath = LH_IpcConstants.ProtonShmPath;
+                    }
+                    else
+                    {
+                        shmPath = shmPath.Trim();
+                    }
+
+                    IntPtr hFile = CreateFileA(
+                        shmPath,
+                        GenericReadWrite,
+                        FileShareReadWriteDelete,
+                        IntPtr.Zero,
+                        OpenExisting,
+                        FileAttributeNormal,
+                        IntPtr.Zero);
+
+                    if (hFile != IntPtr.Zero && hFile != InvalidHandleValue)
+                    {
+                        try
+                        {
+                            if (GetFileSizeEx(hFile, out long fileSize) && fileSize >= LH_IpcConstants.TotalShmBytes)
+                            {
+                                hMap = CreateFileMappingA(
+                                    hFile,
+                                    IntPtr.Zero,
+                                    PageReadWrite,
+                                    0u,
+                                    (uint)LH_IpcConstants.TotalShmBytes,
+                                    null);
+                                if (hMap != IntPtr.Zero)
+                                {
+                                    label = "SHM (Proton file-backed: " + shmPath + ")";
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            CloseHandle(hFile);
+                        }
+                    }
+                }
+
+                if (hMap == IntPtr.Zero) return false;
+
+                view = MapViewOfFile(hMap, FileMapReadWrite, 0u, 0u, new UIntPtr((uint)LH_IpcConstants.TotalShmBytes));
+                if (view == IntPtr.Zero)
+                {
+                    CloseHandle(hMap);
                     return false;
                 }
 
-                uint head = _shmAccessor.ReadUInt32(0x08);
-                for (int i = 0; i < count; i++)
+                uint magic = unchecked((uint)Marshal.ReadInt32(view, 0x04));
+                uint capacity = unchecked((uint)Marshal.ReadInt32(view, 0x10));
+                if (!IsValidHeader(magic, capacity))
                 {
-                    uint slot = head % _shmRingCapacity;
-                    long destOffset = LH_IpcConstants.RingOffsetBytes + (long)slot * LH_IpcConstants.PacketSizeBytes;
-                    _shmAccessor.WriteArray(destOffset, buffer, i * LH_IpcConstants.PacketSizeBytes, LH_IpcConstants.PacketSizeBytes);
-                    Thread.MemoryBarrier();
-                    head++;
-                    _shmAccessor.Write(0x08, head);
+                    UnmapViewOfFile(view);
+                    CloseHandle(hMap);
+                    return false;
                 }
+
+                _winShmMap = hMap;
+                _winShmView = view;
+                _shmRingCapacity = capacity;
+                _connectedShmLabel = label;
                 return true;
             }
             catch
             {
+                if (view != IntPtr.Zero)
+                {
+                    try { UnmapViewOfFile(view); } catch { }
+                }
+                if (hMap != IntPtr.Zero)
+                {
+                    try { CloseHandle(hMap); } catch { }
+                }
+                CleanupShm();
                 return false;
+            }
+        }
+
+        private static bool IsValidHeader(uint magic, uint capacity)
+        {
+            return magic == LH_IpcConstants.MagicSignature
+                && capacity > 0u
+                && (long)capacity * LH_IpcConstants.PacketSizeBytes <= LH_IpcConstants.RingRegionBytes;
+        }
+
+        private uint ReadShmUInt32(int offset)
+        {
+            if (_shmAccessor != null) return _shmAccessor.ReadUInt32(offset);
+            return unchecked((uint)Marshal.ReadInt32(_winShmView, offset));
+        }
+
+        private void WriteShmUInt32(int offset, uint value)
+        {
+            if (_shmAccessor != null)
+            {
+                _shmAccessor.Write(offset, value);
+                return;
+            }
+            Marshal.WriteInt32(_winShmView, offset, unchecked((int)value));
+        }
+
+        private void WriteShmBytes(int destOffset, byte[] source, int sourceIndex, int length)
+        {
+            if (_shmAccessor != null)
+            {
+                _shmAccessor.WriteArray(destOffset, source, sourceIndex, length);
+                return;
+            }
+            Marshal.Copy(source, sourceIndex, IntPtr.Add(_winShmView, destOffset), length);
+        }
+
+        private ShmWriteStatus TryWriteBatchShm(byte[] buffer, int count)
+        {
+            if (!IsShmConnected) return ShmWriteStatus.Invalidated;
+
+            try
+            {
+                // Verify magic on every write so Player restarts trigger immediate detach and UDP fallback
+                uint magic = ReadShmUInt32(0x04);
+                if (magic != LH_IpcConstants.MagicSignature)
+                {
+                    return ShmWriteStatus.Invalidated;
+                }
+
+                uint head = ReadShmUInt32(0x08);
+                uint tail = ReadShmUInt32(0x0C);
+                uint used = unchecked(head - tail);
+                if (used >= _shmRingCapacity || (_shmRingCapacity - used) < (uint)count)
+                {
+                    return ShmWriteStatus.RingFull;
+                }
+
+                for (int i = 0; i < count; i++)
+                {
+                    uint slot = head % _shmRingCapacity;
+                    int destOffset = LH_IpcConstants.RingOffsetBytes + (int)slot * LH_IpcConstants.PacketSizeBytes;
+                    WriteShmBytes(destOffset, buffer, i * LH_IpcConstants.PacketSizeBytes, LH_IpcConstants.PacketSizeBytes);
+                    unchecked { head++; }
+                }
+
+                Thread.MemoryBarrier();
+                WriteShmUInt32(0x08, head);
+                return ShmWriteStatus.Ok;
+            }
+            catch
+            {
+                return ShmWriteStatus.Invalidated;
             }
         }
 
@@ -456,18 +682,18 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 _androidFallback = _androidFallbackFactory?.Invoke(_udpHost, _udpPort);
                 if (_androidFallback != null)
                 {
-                    _logWarning?.Invoke("[LibreHaptics] " + reason + " — switched to AndroidJavaObject(java.net.DatagramSocket) fallback on " + _udpHost + ":" + _udpPort + ".");
+                    _logWarning?.Invoke("[LibreHaptics] " + reason + " - switched to AndroidJavaObject(java.net.DatagramSocket) fallback on " + _udpHost + ":" + _udpPort + ".");
                     LogTransportChangeIfNeeded();
                 }
                 else
                 {
-                    LogThrottledWarning(reason + " — AndroidJavaUDP fallback factory returned null.");
+                    LogThrottledWarning(reason + " - AndroidJavaUDP fallback factory returned null.");
                 }
             }
             catch (Exception ex)
             {
                 CleanupAndroidFallback();
-                LogThrottledWarning(reason + " — AndroidJavaUDP fallback init failed: " + ex.Message);
+                LogThrottledWarning(reason + " - AndroidJavaUDP fallback init failed: " + ex.Message);
             }
         }
 
@@ -512,13 +738,20 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
 
             LhPacketSerializer.WriteLittleEndian(_controlScratch, 0, in ctrl);
 
-            if (_shmAccessor != null)
+            if (IsShmConnected)
             {
-                if (TryWriteBatchShm(_controlScratch, 1))
+                ShmWriteStatus status = TryWriteBatchShm(_controlScratch, 1);
+                if (status == ShmWriteStatus.Ok)
                 {
                     PacketsSent++;
+                    return;
                 }
-                return;
+
+                if (status == ShmWriteStatus.Invalidated)
+                {
+                    CleanupShm();
+                    EnsureUdpOrFallback();
+                }
             }
 
             if (_usingAndroidFallback && _androidFallback != null)
@@ -594,6 +827,17 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             _shmAccessor = null;
             try { _mmf?.Dispose(); } catch { }
             _mmf = null;
+            if (_winShmView != IntPtr.Zero)
+            {
+                try { UnmapViewOfFile(_winShmView); } catch { }
+                _winShmView = IntPtr.Zero;
+            }
+            if (_winShmMap != IntPtr.Zero)
+            {
+                try { CloseHandle(_winShmMap); } catch { }
+                _winShmMap = IntPtr.Zero;
+            }
+            _connectedShmLabel = null;
         }
 
         private void CleanupUdp()

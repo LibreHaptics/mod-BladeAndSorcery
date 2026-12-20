@@ -88,6 +88,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
     public static class LH_IpcConstants
     {
         public const string WindowsShmName = @"Local\LH_SharedHapticInterface_v1";
+        public const string ProtonShmPath = @"Z:\dev\shm\librehaptics_loom_v1";
         public const string PosixShmName = "/librehaptics_loom_v1";
         public const string PosixShmFileName = "librehaptics_loom_v1";
 
