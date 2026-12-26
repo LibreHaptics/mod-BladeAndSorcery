@@ -193,7 +193,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             }
 
             // 3. Track actual airborne state so wall bumps / steps never fake-trigger LandImpact
-            Locomotion activeLoco = _boundPlayerLocomotion ?? _boundLocomotion;
+            Locomotion activeLoco = _boundPlayerLocomotion != null ? _boundPlayerLocomotion : _boundLocomotion;
             if (activeLoco != null)
             {
                 if (!activeLoco.isGrounded)
@@ -399,8 +399,10 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             BindHand(_boundHandRight, ref _boundHandRightCollision);
 
             // Already-grabbed items if any
-            if (_boundHandLeft?.grabbedHandle?.item != null) BindHeldItem(_boundHandLeft.grabbedHandle.item);
-            if (_boundHandRight?.grabbedHandle?.item != null) BindHeldItem(_boundHandRight.grabbedHandle.item);
+            Item leftHeldInit = GetHeldItem(_boundHandLeft);
+            if (leftHeldInit != null) BindHeldItem(leftHeldInit);
+            Item rightHeldInit = GetHeldItem(_boundHandRight);
+            if (rightHeldInit != null) BindHeldItem(rightHeldInit);
 
             // Mana / SpellCasters / Telekinesis
             _boundMana = creature.mana;
@@ -708,7 +710,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
             // Ignore self-ragdoll micro-scrapes (but allow elemental Lightning/Fire status damage)
             if (kind != DamageKind.Lightning && kind != DamageKind.Fire
-                && ci.sourceColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature)
+                && GetCreature(ci.sourceColliderGroup) == _boundCreature)
             {
                 return;
             }
@@ -803,7 +805,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 case DamageType.Fire: return DamageKind.Fire;
                 case DamageType.Energy:
                 {
-                    string spellId = ci.casterHand?.spellInstance?.id;
+                    string spellId = (ci.casterHand != null && ci.casterHand.spellInstance != null) ? ci.casterHand.spellInstance.id : null;
                     SpellElement elem = BasHapticSynthesizer.ClassifySpellElement(spellId);
                     if (elem == SpellElement.Lightning) return DamageKind.Lightning;
                     if (elem == SpellElement.Fire) return DamageKind.Fire;
@@ -829,14 +831,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (_synth == null || _boundCreature == null || ci == null) return;
 
-            Item sourceItem = ci.sourceColliderGroup?.collisionHandler?.item;
+            Item sourceItem = GetItem(ci.sourceColliderGroup);
             Item heldItem = sourceItem;
             HandMask hands = GetPlayerHoldingHands(heldItem);
             bool heldIsSource = true;
 
             if (hands == HandMask.None)
             {
-                heldItem = ci.targetColliderGroup?.collisionHandler?.item;
+                heldItem = GetItem(ci.targetColliderGroup);
                 hands = GetPlayerHoldingHands(heldItem);
                 heldIsSource = false;
             }
@@ -847,7 +849,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             MaterialData otherMaterial = heldIsSource ? ci.targetMaterial : ci.sourceMaterial;
 
             // Ignore self-collisions with the player's own ragdoll
-            Creature otherCreature = otherGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature;
+            Creature otherCreature = GetCreature(otherGroup);
             if (otherCreature == _boundCreature) return;
 
             float speed = ci.impactVelocity.magnitude;
@@ -884,7 +886,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnHeldItemUnpenetrate(Damager damager, CollisionInstance collision, bool wentThrough, EventTime eventTime)
         {
             if (eventTime != EventTime.OnEnd || _synth == null || _boundCreature == null || damager == null) return;
-            Item item = damager.collisionHandler?.item;
+            Item item = damager.collisionHandler != null ? damager.collisionHandler.item : null;
             if (item == null) return;
 
             HandMask hands = GetPlayerHoldingHands(item);
@@ -905,7 +907,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             HandMask hands = parryingItem != null ? GetPlayerHoldingHands(parryingItem) : HandMask.Right;
             if (hands == HandMask.None) hands = HandMask.Right;
 
-            bool isShield = parryingItem?.data != null && parryingItem.data.type == ItemData.Type.Shield;
+            bool isShield = parryingItem != null && parryingItem.data != null && parryingItem.data.type == ItemData.Type.Shield;
             float speed = ci != null ? ci.impactVelocity.magnitude : 4.5f;
             _synth.EmitParryOrShieldBlock(hands, isShield, speed, GetMonotonicMs());
         }
@@ -915,21 +917,21 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (_synth == null || _boundCreature == null || target != _boundCreature) return;
             HandMask hands = item != null ? GetPlayerHoldingHands(item) : HandMask.Right;
             if (hands == HandMask.None) hands = HandMask.Right;
-            bool isShield = item?.data != null && item.data.type == ItemData.Type.Shield;
+            bool isShield = item != null && item.data != null && item.data.type == ItemData.Type.Shield;
             _synth.EmitParryOrShieldBlock(hands, isShield, 4.5f, GetMonotonicMs());
         }
 
         private void OnRagdollSliced(RagdollPart part, EventTime eventTime)
         {
             if (eventTime != EventTime.OnEnd || _synth == null || _boundCreature == null || part == null) return;
-            Creature victim = part.ragdoll?.creature;
+            Creature victim = part.ragdoll != null ? part.ragdoll.creature : null;
             if (victim == null || victim == _boundCreature) return;
 
             long nowMs = GetMonotonicMs();
             HandMask hands = HandMask.None;
 
             // Check victim's last damage source first
-            Item weapon = victim.lastDamage?.sourceColliderGroup?.collisionHandler?.item;
+            Item weapon = victim.lastDamage != null ? GetItem(victim.lastDamage.sourceColliderGroup) : null;
             if (weapon != null)
             {
                 hands = GetPlayerHoldingHands(weapon);
@@ -955,12 +957,11 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (_synth == null || _boundCreature == null || hand == null || hit == null) return;
             if (hand.creature != _boundCreature) return;
-            if (hit.targetColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
+            if (GetCreature(hit.targetColliderGroup) == _boundCreature) return;
 
             // Ignore punching/brushing static walls; trigger on creatures, items, or breakables
-            bool hitEntity = hit.targetColliderGroup?.collisionHandler?.isRagdollPart == true
-                          || hit.targetColliderGroup?.collisionHandler?.isItem == true
-                          || hit.targetColliderGroup?.collisionHandler?.isBreakable == true;
+            CollisionHandler punchHandler = GetHandler(hit.targetColliderGroup);
+            bool hitEntity = punchHandler != null && (punchHandler.isRagdollPart || punchHandler.isItem || punchHandler.isBreakable);
             if (!hitEntity) return;
 
             bool isLeft = hand.side == Side.Left;
@@ -971,14 +972,15 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (_synth == null || _boundCreature == null || ci == null) return;
 
-            RagdollHand hand = ci.sourceColliderGroup?.collisionHandler?.ragdollPart as RagdollHand;
+            CollisionHandler srcHandler = GetHandler(ci.sourceColliderGroup);
+            RagdollHand hand = srcHandler != null ? srcHandler.ragdollPart as RagdollHand : null;
             if (hand == null || hand.creature != _boundCreature) return;
-            if (hand.grabbedHandle != null) return; // Holding an item — handled by OnHeldItemCollision
-            if (ci.targetColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
+            if (hand.grabbedHandle != null) return; // Holding an item - handled by OnHeldItemCollision
+            if (GetCreature(ci.targetColliderGroup) == _boundCreature) return;
 
             // Only emit unarmed collision punch when hitting a creature or physical item (not gentle wall touches)
-            bool hitEntity = ci.targetColliderGroup?.collisionHandler?.isRagdollPart == true
-                          || ci.targetColliderGroup?.collisionHandler?.isItem == true;
+            CollisionHandler targetHandler = GetHandler(ci.targetColliderGroup);
+            bool hitEntity = targetHandler != null && (targetHandler.isRagdollPart || targetHandler.isItem);
             if (!hitEntity) return;
 
             _synth.EmitPunchHit(hand.side == Side.Left, ci.impactVelocity.magnitude, GetMonotonicMs());
@@ -987,12 +989,11 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnPlayerFootCollision(CollisionInstance ci)
         {
             if (_synth == null || _boundCreature == null || ci == null) return;
-            if (ci.targetColliderGroup?.collisionHandler?.ragdollPart?.ragdoll?.creature == _boundCreature) return;
+            if (GetCreature(ci.targetColliderGroup) == _boundCreature) return;
 
             // Filter out terrain walking steps: require enemy ragdoll or physics item/breakable
-            bool hitTarget = ci.targetColliderGroup?.collisionHandler?.isRagdollPart == true
-                          || ci.targetColliderGroup?.collisionHandler?.isItem == true
-                          || ci.targetColliderGroup?.collisionHandler?.isBreakable == true;
+            CollisionHandler footHandler = GetHandler(ci.targetColliderGroup);
+            bool hitTarget = footHandler != null && (footHandler.isRagdollPart || footHandler.isItem || footHandler.isBreakable);
             if (!hitTarget) return;
 
             _synth.EmitKickHit(ci.impactVelocity.magnitude, GetMonotonicMs());
@@ -1031,7 +1032,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
             // Determine which hand holds the bow vs the bowstring
             bool bowHandIsLeft = hand.side == Side.Right;
-            if (bowString?.item != null)
+            if (bowString != null && bowString.item != null)
             {
                 HandMask bowHands = GetPlayerHoldingHands(bowString.item);
                 if (bowHands == HandMask.Left) bowHandIsLeft = true;
@@ -1078,14 +1079,14 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnTelekinesisRepel(SpellCaster caster, SpellTelekinesis tk, Side side, Handle handle, EventTime eventTime)
         {
             if (eventTime != EventTime.OnStart || _synth == null || _boundCreature == null) return;
-            if (caster?.mana?.creature != _boundCreature) return;
+            if (GetCasterCreature(caster) != _boundCreature) return;
             _synth.EmitTelekinesisImpulse(side == Side.Left, isPush: true);
         }
 
         private void OnTelekinesisPull(SpellCaster caster, SpellTelekinesis tk, Side side, Handle handle, EventTime eventTime)
         {
             if (eventTime != EventTime.OnStart || _synth == null || _boundCreature == null) return;
-            if (caster?.mana?.creature != _boundCreature) return;
+            if (GetCasterCreature(caster) != _boundCreature) return;
             _synth.EmitTelekinesisImpulse(side == Side.Left, isPush: false);
         }
 
@@ -1105,7 +1106,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (tk == null || tk.catchedHandle == null) return;
             float mass = 2.0f;
             if (tk.catchedHandle.physicBody != null) mass = tk.catchedHandle.physicBody.mass;
-            else if (tk.catchedHandle.item?.physicBody != null) mass = tk.catchedHandle.item.physicBody.mass;
+            else if (tk.catchedHandle.item != null && tk.catchedHandle.item.physicBody != null) mass = tk.catchedHandle.item.physicBody.mass;
             _synth.TickTelekinesisHold(isLeft, mass, nowMs);
         }
 
@@ -1116,7 +1117,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             ref float prevEnergy,
             long nowMs)
         {
-            Item held = hand?.grabbedHandle?.item;
+            Item held = GetHeldItem(hand);
             if (held == null || held.imbues == null || held.imbues.Count == 0)
             {
                 prevItem = null;
@@ -1183,7 +1184,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnPlayerHandGrab(Side side, Handle handle, float axisPosition, HandlePose orientation, EventTime eventTime)
         {
             if (eventTime != EventTime.OnEnd || _synth == null) return;
-            if (handle?.item != null)
+            if (handle != null && handle.item != null)
             {
                 BindHeldItem(handle.item);
             }
@@ -1193,7 +1194,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnPlayerHandUnGrab(Side side, Handle handle, bool throwing, EventTime eventTime)
         {
             if (eventTime != EventTime.OnEnd) return;
-            Item item = handle?.item;
+            Item item = handle != null ? handle.item : null;
             if (item != null && GetPlayerHoldingHands(item) == HandMask.None)
             {
                 UnbindHeldItem(item);
@@ -1281,17 +1282,17 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 _boundNpcManas.Add(mana);
             }
 
-            BindNpcGravitySpell(mana.casterLeft?.spellInstance as SpellCastGravity);
-            BindNpcGravitySpell(mana.casterRight?.spellInstance as SpellCastGravity);
+            BindNpcGravitySpell(GetGravitySpell(mana.casterLeft));
+            BindNpcGravitySpell(GetGravitySpell(mana.casterRight));
         }
 
         private void UnbindNpcMage(Creature npc)
         {
-            if (npc?.mana == null) return;
+            if (npc == null || npc.mana == null) return;
             Mana mana = npc.mana;
 
-            UnbindNpcGravitySpell(mana.casterLeft?.spellInstance as SpellCastGravity);
-            UnbindNpcGravitySpell(mana.casterRight?.spellInstance as SpellCastGravity);
+            UnbindNpcGravitySpell(GetGravitySpell(mana.casterLeft));
+            UnbindNpcGravitySpell(GetGravitySpell(mana.casterRight));
 
             mana.OnSpellLoadEvent -= OnNpcSpellLoad;
             mana.OnSpellUnloadEvent -= OnNpcSpellUnload;
@@ -1301,7 +1302,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void BindNpcGravitySpell(SpellCastGravity grav)
         {
             if (grav == null) return;
-            if (grav.spellCaster?.mana?.creature == _boundCreature) return;
+            if (GetCasterCreature(grav.spellCaster) == _boundCreature) return;
 
             for (int i = 0; i < _boundNpcGravitySpells.Count; i++)
             {
@@ -1364,7 +1365,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
 
         private void OnNpcSpellLoad(SpellData spellInstance, SpellCaster caster)
         {
-            if (caster?.mana?.creature == _boundCreature) return;
+            if (GetCasterCreature(caster) == _boundCreature) return;
             if (spellInstance is SpellCastGravity grav)
             {
                 BindNpcGravitySpell(grav);
@@ -1391,10 +1392,10 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnNpcGravityPush(SpellCastGravity spell, Vector3 pushVector, Collider[] colliders, int collidersCount)
         {
             if (_synth == null || _boundCreature == null || spell == null) return;
-            if (spell.spellCaster?.mana?.creature == _boundCreature) return;
+            if (GetCasterCreature(spell.spellCaster) == _boundCreature) return;
 
             bool hitPlayer = false;
-            Collider playerCapsule = Player.local?.locomotion?.capsuleCollider;
+            Collider playerCapsule = (Player.local != null && Player.local.locomotion != null) ? Player.local.locomotion.capsuleCollider : null;
 
             if (colliders != null && collidersCount > 0)
             {
@@ -1438,7 +1439,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             {
                 Vector3 incomingFrom = pushVector.sqrMagnitude > 1e-4f
                     ? -pushVector
-                    : ((spell.spellCaster?.magicSource != null ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
+                    : (((spell.spellCaster != null && spell.spellCaster.magicSource != null) ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
                 EmitDirectionalGravityPush(incomingFrom, 22f, GetMonotonicMs());
             }
         }
@@ -1446,12 +1447,12 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         private void OnNpcGravityPostPush(SpellCastGravity spell, Vector3 pushVector, HashSet<Item> items, HashSet<Creature> creatures)
         {
             if (_synth == null || _boundCreature == null || spell == null) return;
-            if (spell.spellCaster?.mana?.creature == _boundCreature) return;
+            if (GetCasterCreature(spell.spellCaster) == _boundCreature) return;
             if (creatures == null || !creatures.Contains(_boundCreature)) return;
 
             Vector3 incomingFrom = pushVector.sqrMagnitude > 1e-4f
                 ? -pushVector
-                : ((spell.spellCaster?.magicSource != null ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
+                : (((spell.spellCaster != null && spell.spellCaster.magicSource != null) ? spell.spellCaster.magicSource.position : Vector3.zero) - _boundCreature.Center);
             EmitDirectionalGravityPush(incomingFrom, 24f, GetMonotonicMs());
         }
 
@@ -1478,7 +1479,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
         {
             if (ci == null) return false;
 
-            Item srcItem = ci.sourceColliderGroup?.collisionHandler?.item;
+            Item srcItem = GetItem(ci.sourceColliderGroup);
             if (srcItem != null)
             {
                 if (ContainsArrowOrBolt(srcItem.itemId)) return true;
@@ -1538,8 +1539,8 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             isBlunt = ci.damageStruct.damageType == DamageType.Blunt;
             weaponClass = MeleeWeaponClass.Medium;
 
-            string id = heldItem?.itemId ?? string.Empty;
-            string category = heldItem?.data?.category ?? string.Empty;
+            string id = heldItem != null && heldItem.itemId != null ? heldItem.itemId : string.Empty;
+            string category = (heldItem != null && heldItem.data != null && heldItem.data.category != null) ? heldItem.data.category : string.Empty;
 
             if (ContainsAnyCI(id, "Hammer", "Maul", "Mace", "Club", "Morningstar", "Staff", "Flail") ||
                 ContainsAnyCI(category, "Blunt", "Mace", "Maul", "Hammer", "Staff"))
@@ -1562,7 +1563,7 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
                 return;
             }
 
-            float mass = heldItem?.physicBody != null ? heldItem.physicBody.mass : 0f;
+            float mass = (heldItem != null && heldItem.physicBody != null) ? heldItem.physicBody.mass : 0f;
             if (mass > 0.05f)
             {
                 if (mass < 1.15f) weaponClass = MeleeWeaponClass.Light;
@@ -1598,6 +1599,44 @@ namespace LibreHaptics.BladeAndSorcery.GameBridge
             if (otherGroup != null && otherGroup.isMetal) return true;
             if (ci.damageStruct.hitRagdollPart != null && ci.damageStruct.hitRagdollPart.hasMetalArmor) return true;
             return false;
+        }
+
+
+        // UnityEngine.Object-safe null helpers (avoid C# ?. / ?? bypassing Unity fake-null == operator)
+        private static CollisionHandler GetHandler(ColliderGroup group)
+        {
+            return group != null ? group.collisionHandler : null;
+        }
+
+        private static Creature GetCreature(ColliderGroup group)
+        {
+            CollisionHandler handler = GetHandler(group);
+            if (handler == null || handler.ragdollPart == null || handler.ragdollPart.ragdoll == null) return null;
+            return handler.ragdollPart.ragdoll.creature;
+        }
+
+        private static Item GetItem(ColliderGroup group)
+        {
+            CollisionHandler handler = GetHandler(group);
+            return handler != null ? handler.item : null;
+        }
+
+        private static Item GetHeldItem(RagdollHand hand)
+        {
+            if (hand == null || hand.grabbedHandle == null) return null;
+            return hand.grabbedHandle.item;
+        }
+
+        private static Creature GetCasterCreature(SpellCaster caster)
+        {
+            if (caster == null || caster.mana == null) return null;
+            return caster.mana.creature;
+        }
+
+        private static SpellCastGravity GetGravitySpell(SpellCaster caster)
+        {
+            if (caster == null) return null;
+            return caster.spellInstance as SpellCastGravity;
         }
 
         private static long GetMonotonicMs()

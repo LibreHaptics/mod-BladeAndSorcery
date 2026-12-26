@@ -149,6 +149,12 @@ Outputs:
 
 ---
 
+## Disclaimer
+
+This is an unofficial community mod and is not affiliated with, endorsed by, or sponsored by WarpFrog. All trademarks belong to their respective owners.
+
+---
+
 ## License
 
 This project is 100% clean-room open source under the **MIT License** - see [LICENSE](LICENSE).

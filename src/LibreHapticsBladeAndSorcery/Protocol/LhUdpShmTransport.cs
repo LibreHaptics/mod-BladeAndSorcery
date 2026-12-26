@@ -102,6 +102,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
         private long _lastErrorLogMs = -LogThrottleIntervalMs;
         private LhTransportKind _lastLoggedTransport = LhTransportKind.None;
         private string _activeGameId;
+        private bool _shmDisabledByReconfigure;
         private bool _sendingHandshake;
         private bool _disposed;
 
@@ -199,18 +200,28 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             string nextHost = string.IsNullOrWhiteSpace(host) ? LH_IpcConstants.DefaultUdpHost : host.Trim();
             int nextPort = (port > 0 && port <= 65535) ? port : LH_IpcConstants.DefaultUdpPort;
 
-            if (string.Equals(_udpHost, nextHost, StringComparison.OrdinalIgnoreCase) && _udpPort == nextPort)
+            bool customUdp = !IsLoopbackHost(nextHost) || nextPort != LH_IpcConstants.DefaultUdpPort;
+            if (string.Equals(_udpHost, nextHost, StringComparison.OrdinalIgnoreCase)
+                && _udpPort == nextPort
+                && _shmDisabledByReconfigure == customUdp)
             {
                 return;
             }
 
             _udpHost = nextHost;
             _udpPort = nextPort;
+            _shmDisabledByReconfigure = customUdp;
 
+            CleanupShm();
             CleanupUdp();
             CleanupAndroidFallback();
             _usingAndroidFallback = false;
             _csharpSocketFailedPermanently = false;
+
+            if (!customUdp && ShouldUseShm())
+            {
+                TryConnectShm();
+            }
 
             EnsureUdpOrFallback();
             LogTransportChangeIfNeeded();
@@ -362,9 +373,19 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
             return false;
         }
 
+        private static bool IsLoopbackHost(string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return true;
+            string trimmed = host.Trim();
+            return string.Equals(trimmed, "127.0.0.1", StringComparison.Ordinal)
+                || string.Equals(trimmed, "localhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(trimmed, "::1", StringComparison.Ordinal);
+        }
+
         private bool ShouldUseShm()
         {
-            if (_forceUdpOnly || _isAndroid) return false;
+            if (_forceUdpOnly || _isAndroid || _shmDisabledByReconfigure) return false;
+            if (!IsLoopbackHost(_udpHost)) return false;
             if (!string.IsNullOrWhiteSpace(_customShmFilePath)) return true;
             if (!string.IsNullOrWhiteSpace(SafeGetEnv("LH_SHM_PATH"))) return true;
             return IsWindowsPlatform();
@@ -646,6 +667,7 @@ namespace LibreHaptics.BladeAndSorcery.Protocol
                 {
                     if (!IPAddress.TryParse(_udpHost, out IPAddress ip))
                     {
+                        LogThrottledWarning("Invalid UDP IP '" + _udpHost + "' - falling back to 127.0.0.1.");
                         ip = IPAddress.Loopback;
                     }
                     _udpEndPoint = new IPEndPoint(ip, _udpPort);

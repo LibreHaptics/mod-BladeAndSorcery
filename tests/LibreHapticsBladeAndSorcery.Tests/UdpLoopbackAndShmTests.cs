@@ -179,6 +179,50 @@ namespace LibreHaptics.BladeAndSorcery.Tests
         }
 
         [Fact]
+        public void ReconfigureUdp_DetachesShmWhenCustomPortSelected_AndWarnsOnInvalidIp()
+        {
+            string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_reconf_shm_{Guid.NewGuid():N}.bin");
+            using var rx = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            rx.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            rx.ReceiveTimeout = 1000;
+            int customPort = ((IPEndPoint)rx.LocalEndPoint).Port;
+            var warnings = new System.Collections.Generic.List<string>();
+
+            try
+            {
+                File.WriteAllBytes(tmpPath, CreateValidShmBuffer());
+                using var transport = new LhUdpShmTransport(
+                    "127.0.0.1",
+                    LH_IpcConstants.DefaultUdpPort,
+                    isAndroid: false,
+                    forceUdpOnly: false,
+                    customShmFilePath: tmpPath,
+                    logWarning: msg => warnings.Add(msg));
+
+                Assert.Equal(LhTransportKind.Shm, transport.ActiveTransport);
+
+                transport.ReconfigureUdp("127.0.0.1", customPort);
+                Assert.Equal(LhTransportKind.Udp, transport.ActiveTransport);
+
+                var pkt = LH_EventPacket.CreateParametric(
+                    LH_BusID.UiFeedback, LH_ZoneHint.Torso, LH_Flags.SuppressEms,
+                    0f, 0f, 1f, 0.3f, 0.5f, 0.5f, 100f, 0f, 60f, LH_WaveShape.Sine, EffectTags.Grab_Right);
+                Assert.True(transport.Send(in pkt));
+
+                byte[] buf = new byte[128];
+                EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                Assert.Equal(64, rx.ReceiveFrom(buf, ref ep));
+
+                transport.ReconfigureUdp("not-an-ip-address", customPort);
+                Assert.Contains(warnings, w => w.Contains("not-an-ip-address"));
+            }
+            finally
+            {
+                try { File.Delete(tmpPath); } catch { }
+            }
+        }
+
+        [Fact]
         public void SendBatch_DoesNotCorruptPacket0_OnShmFallbackOrShmReconnect()
         {
             string tmpPath = Path.Combine(Path.GetTempPath(), $"lh_bas_reentrant_{Guid.NewGuid():N}.bin");
