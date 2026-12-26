@@ -1,15 +1,15 @@
 # LibreHaptics for Blade & Sorcery (Nomad & PCVR)
 
-Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** script mod for **Blade & Sorcery (1.0 / 1.1 Rakta)** — compiled into a single self-contained **`LibreHapticsBladeAndSorcery.dll`** that works identically on **Meta Quest Standalone (`Blade & Sorcery: Nomad`, `com.Warpfrog.BladeAndSorcery`, Scripting 2.0)** and **PCVR (Steam / Oculus)**.
+Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** script mod for **Blade & Sorcery (1.0 / 1.1 Rakta)**, compiled into a single self-contained **`LibreHapticsBladeAndSorcery.dll`** that works identically on **Meta Quest Standalone (`Blade & Sorcery: Nomad`, `com.Warpfrog.BladeAndSorcery`, Scripting 2.0)** and **PCVR (Steam / Oculus / Linux Proton)**.
 
 ## Key Architecture Highlights
 
 - **Single DLL, Zero Harmony (`0Harmony.dll`):** Uses exclusively official `ThunderRoad` public APIs (`ThunderScript`, `EventManager`, `Creature`, `RagdollHand`, `CollisionHandler`, `Damager`, `Holder`, `BowString`, `SpellCaster`, `Mana`, `SpellTelekinesis`, `Imbue`, `Locomotion`, `WaterHandler`, `TimeManager`, `ModOption`).
 - **3-Tier Zero-Allocation Transport (`ABI v1.1`):**
-  1. **PCVR (Windows):** 128 KB Shared Memory (`Local\LH_SharedHapticInterface_v1`, validating `'LOOM'` magic `0x4D4F4F4C` and `ring_capacity > 0`, auto-retrying every 3 s if the daemon starts late).
+  1. **PCVR (Windows & Linux Proton):** 128 KB Shared Memory (`Local\LH_SharedHapticInterface_v1` on native Windows, or file-backed `LH_SHM_PATH` / `Z:\dev\shm\librehaptics_loom_v1` under Steam Proton, validating `'LOOM'` magic `0x4D4F4F4C`, `ring_capacity > 0`, and ring-full guard, auto-retrying every 3 s if the daemon starts late).
   2. **Quest Nomad & PCVR Fallback:** Non-blocking `System.Net.Sockets.Socket` UDP to `127.0.0.1:19800` (configurable via VR Mod Options or `LH_UDP_HOST` / `LH_UDP_PORT`).
   3. **Nomad IL2CPP Emergency Fallback:** Automatically switches to native Android SDK `java.net.DatagramSocket` via `UnityEngine.AndroidJavaObject` if C# sockets are ever unavailable.
-- **Pure 3D Torso Coordinate Space (TCS):** Projects hits onto the normalized unit torso cylinder `(ux, y, uz)` relative to live VR head horizontal yaw — zero Z-flattening, zero flank duplication, plus canonical anatomical anchors (`Head Y=+1.35`, `Arms (±1.40, 0.35, 0.25)`, `Hands (±1.80, 0.20, 0.50)`, `Feet Y=-1.25`, `Heart (-0.30, 0.65, 0.95)`).
+- **Pure 3D Torso Coordinate Space (TCS):** Projects hits onto the normalized unit torso cylinder `(ux, y, uz)` relative to live VR head horizontal yaw: zero Z-flattening, zero flank duplication, plus canonical anatomical anchors (`Head Y=+1.35`, `Arms (±1.40, 0.35, 0.25)`, `Hands (±1.80, 0.20, 0.50)`, `Feet Y=-1.25`, `Heart (-0.30, 0.65, 0.95)`).
 - **Strict Explicit EMS Modality (`ABI v1.1`):** Every packet explicitly sets either `PreferEms` (parries, shield blocks, player Lightning sparks/casts, incoming Lightning shock, direct arm/hand damage, heavy combat strikes & dismemberment) or `SuppressEms` (torso/head/feet physical hits, arrows, light/medium melee swings, fire, gravity, bow draw/release, telekinesis, holsters, grab, healing, heartbeat, Focus slow-mo, landings, water/drowning), with a global **EMS Hints** toggle in Mod Options.
 - **Zero Frame-Pacing Stall & Clean Level Transitions:** Zero background threads, zero `unsafe` blocks, zero per-frame heap allocations, and strict unbind-before-bind lifecycle across `onPossess` / `onUnpossess` / `onLevelLoad` / `onLevelUnload`.
 
@@ -17,14 +17,14 @@ Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** s
 
 ## Installation
 
-### Meta Quest Standalone — *Blade & Sorcery: Nomad*
+### Meta Quest Standalone: *Blade & Sorcery: Nomad*
 
-#### Option A — In-Game Mod Manager (Recommended for Horizon OS v63+)
+#### Option A: In-Game Mod Manager (Recommended for Horizon OS v63+)
 1. Open **Blade & Sorcery: Nomad** on your Meta Quest.
 2. Go to **Mods** in the main menu, search for **`LibreHaptics`**, and install it directly inside the game *(Meta Horizon OS v63+ restricts external apps from writing to `Android/data` via SAF)*.
 3. Connect your haptic vest/arms in **LibreHaptics Player Lite** and launch **Blade & Sorcery: Nomad**.
 
-#### Option B — Manual Installation (ADB / SideQuest / File Manager)
+#### Option B: Manual Installation (ADB / SideQuest / File Manager)
 1. Download `LibreHaptics-BladeAndSorcery-<version>.zip` from **GitHub Releases**.
 2. Extract the `LibreHaptics/` folder into:
    ```text
@@ -35,7 +35,7 @@ Official 100% clean-room, MIT-licensed **LibreHaptics (ABI v1.1 + LHFX v1.1)** s
    *(Or run `./deploy_to_quest.sh` with your Quest connected via USB.)*
 3. Launch **LibreHaptics Player Lite**, connect your hardware, then launch **Blade & Sorcery: Nomad**.
 
-### PCVR — Steam / Oculus
+### PCVR: Steam / Oculus / Linux Proton
 1. Download `LibreHaptics-BladeAndSorcery-<version>.zip` from **GitHub Releases**.
 2. Extract the `LibreHaptics/` folder into:
    ```text
@@ -72,15 +72,15 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | Category | Effect Tag (`metadata.id`, case-insensitive) | Default EMS Mode | Notes |
 |---|---|---|---|
 | **Player Damage & Death** | `PlayerDamage_Slash` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | 4-step directional torso slash trajectory (`50 ms` cadence from real `impactVelocity`) |
-| | `PlayerDamage_Pierce` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | Dedicated high-impact arrow/bolt & thrust punch (`130–195 ms` ERM spin-up, `BypassLimiter`) |
+| | `PlayerDamage_Pierce` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | Dedicated high-impact arrow/bolt & thrust punch (`130-195 ms` ERM spin-up, `BypassLimiter`) |
 | | `PlayerDamage_PierceExit` | `SuppressEms` | Opposite-cylinder `(-ux, y, -uz)` exit pulse on deep sword/spear torso skewers (excluded for arrows) |
 | | `PlayerDamage_Blunt` | `SuppressEms` (Torso) / `PreferEms` (Arm/Hand) | Punchy torso/head impact (`BypassLimiter`); massive shockwave for heavy/boss slams |
 | | `PlayerDamage_Lightning` | `PreferEms` | Intense full-body shock (Torso + dual-arm EMS spasm, `BypassLimiter \| ActiveBraking`, high floor even on small mage ticks) |
-| | `PlayerDamage_Fire` | `SuppressEms` | Warm undulating `58–92 Hz` Noise wave |
-| | `PlayerDamage_Gravity` | `SuppressEms` | Soft wide directional push wave (`spread 1.40–1.95 m`) |
+| | `PlayerDamage_Fire` | `SuppressEms` | Warm undulating `58-92 Hz` Noise wave |
+| | `PlayerDamage_Gravity` | `SuppressEms` | Soft wide directional push wave (`spread 1.40-1.95 m`) |
 | | `PlayerDeath` | `SuppressEms` | Omnidirectional `(0, 0, 0)`, `spread = 1.40 m`, `BypassLimiter` |
-| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `SuppressEms` (`PreferEms` on heavy hits `>= 6.8 m/s`) | Crisp ERM-tuned combat feedback (`60–92 ms`, scaled below incoming damage; static walls `< 4.0 m/s` ignored) |
-| | `MeleeHitMetal_Left`, `MeleeHitMetal_Right`, `MeleeHitMetal_TwoHanded` | `SuppressEms` (`PreferEms` on heavy metal `>= 5.2 m/s`) | Crisp `162–218 Hz` steel/armor clash |
+| **Melee, Parry & Shield** | `MeleeHit_Left`, `MeleeHit_Right`, `MeleeHit_TwoHanded` | `SuppressEms` (`PreferEms` on heavy hits `>= 6.8 m/s`) | Crisp ERM-tuned combat feedback (`60-92 ms`, scaled below incoming damage; static walls `< 4.0 m/s` ignored) |
+| | `MeleeHitMetal_Left`, `MeleeHitMetal_Right`, `MeleeHitMetal_TwoHanded` | `SuppressEms` (`PreferEms` on heavy metal `>= 5.2 m/s`) | Crisp `162-218 Hz` steel/armor clash |
 | | `PunchHit_Left`, `PunchHit_Right` | `SuppressEms` (`PreferEms` on heavy `>= 6.0 m/s`) | Crisp hand-zone unarmed strike (ignores static walls) |
 | | `KickHit` | `SuppressEms` | `Feet` zone (`Y = -1.25`) |
 | | `MeleeDismember_Left`, `MeleeDismember_Right` | `PreferEms` | Heavy dismemberment/decapitation accent |
@@ -89,9 +89,9 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | | `ShieldBlock_Left`, `ShieldBlock_Right` | `PreferEms` (arm) + `SuppressEms` (chest) | Resonant shield block impact + grounded vest shock transfer |
 | **Archery** | `BowDraw` | `SuppressEms` | Delta-driven gentle upper-back (`Z = -0.95`) + balanced front tension while actively drawing |
 | | `BowRelease` | `SuppressEms` | Elastic bow-arm + string-hand release snap |
-| **Magic & Telekinesis** | `SpellCharge_Fire_Left`, `SpellCharge_Fire_Right` | `SuppressEms` | Warm `62–108 Hz` charge hum |
+| **Magic & Telekinesis** | `SpellCharge_Fire_Left`, `SpellCharge_Fire_Right` | `SuppressEms` | Warm `62-108 Hz` charge hum |
 | | `SpellCharge_Lightning_Left`, `SpellCharge_Lightning_Right` | `PreferEms` + `SuppressEms` | Continuous gentle vibro hum + crisp Anti-Tetanus-safe EMS arc sparks (`44 ms` every `>= 265 ms`) |
-| | `SpellCharge_Gravity_Left`, `SpellCharge_Gravity_Right` | `SuppressEms` | Deep `30–54 Hz` gravity pulse |
+| | `SpellCharge_Gravity_Left`, `SpellCharge_Gravity_Right` | `SuppressEms` | Deep `30-54 Hz` gravity pulse |
 | | `SpellCharge_Generic_Left`, `SpellCharge_Generic_Right` | `SuppressEms` | Safe fallback for modded spells |
 | | `SpellCast_Fire_Left`, `SpellCast_Fire_Right` | `SuppressEms` | Fireball cast recoil (+ shoulder kick on full charge) |
 | | `SpellCast_Lightning_Left`, `SpellCast_Lightning_Right` | `PreferEms` | Lightning surge burst |
@@ -109,7 +109,7 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 | | `Holster_HipsRight` | `SuppressEms` | Right hip `(+0.75, -0.70, +0.35)` |
 | | `Grab_Left`, `Grab_Right` | `SuppressEms` | Delicate hand grip confirmation |
 | | `HealPotion` | `SuppressEms` | Warm chest healing wave (potion / food / spell heal) |
-| **Vitals & Environment** | `Heartbeat` | `SuppressEms` | Crisp single-beat ERM-friendly pulse at `(-0.30, 0.65, 0.95)` below 30% HP (`68–112 BPM`, no overlap) |
+| **Vitals & Environment** | `Heartbeat` | `SuppressEms` | Crisp single-beat ERM-friendly pulse at `(-0.30, 0.65, 0.95)` below 30% HP (`68-112 BPM`, no overlap) |
 | | `FocusEnter`, `FocusExit` | `SuppressEms` | Slow-motion entry & exit bass swell |
 | | `LandImpact` | `SuppressEms` | Airborne-gated downward landing (`>= 3.8 m/s` Feet + `>= 7.2 m/s` lower Torso) |
 | | `WaterSplash` | `SuppressEms` | Water entry splash wave |
@@ -125,8 +125,8 @@ Every parametric packet carries a deterministic 32-bit **FNV-1a (ASCII lowercase
 dotnet test tests/LibreHapticsBladeAndSorcery.Tests/LibreHapticsBladeAndSorcery.Tests.csproj
 ```
 
-### 2. Populate Local `refs/` (Never Committed — Ignored by `.gitignore`)
-Copy the following assemblies from your **PCVR** install (`BladeAndSorcery_Data/Managed/`) — or locally generated stub DLLs from your **Quest Nomad** APK — into `refs/`:
+### 2. Populate Local `refs/` (Never Committed, Ignored by `.gitignore`)
+Copy the following assemblies from your **PCVR** install (`BladeAndSorcery_Data/Managed/`), or locally generated stub DLLs from your **Quest Nomad** APK, into `refs/`:
 - `ThunderRoad.dll`
 - `UnityEngine.dll`
 - `UnityEngine.CoreModule.dll`
@@ -139,8 +139,8 @@ Copy the following assemblies from your **PCVR** install (`BladeAndSorcery_Data/
 ./build_bas_lh.sh
 ```
 Outputs:
-- `dist/LibreHaptics-BladeAndSorcery-1.0.0.zip` (containing strictly `LibreHaptics/manifest.json` + `LibreHaptics/LibreHapticsBladeAndSorcery.dll`)
-- `dist/LibreHaptics-BladeAndSorcery-1.0.0.zip.sha256`
+- `dist/LibreHaptics-BladeAndSorcery-<version>.zip` (containing strictly `LibreHaptics/manifest.json` + `LibreHaptics/LibreHapticsBladeAndSorcery.dll`)
+- `dist/LibreHaptics-BladeAndSorcery-<version>.zip.sha256`
 
 ### 4. Deploy Directly to Connected Meta Quest (USB ADB)
 ```bash
@@ -151,5 +151,5 @@ Outputs:
 
 ## License
 
-This project is 100% clean-room open source under the **MIT License** — see [LICENSE](LICENSE).
+This project is 100% clean-room open source under the **MIT License** - see [LICENSE](LICENSE).
 No proprietary Warpfrog / Unity assemblies, APKs, or game assets are included or distributed.
